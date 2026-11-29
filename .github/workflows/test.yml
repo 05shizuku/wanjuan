@@ -17,4 +17,4 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci || npm install
-      - run: npm test
+      - run: node --test --test-reporter=spec

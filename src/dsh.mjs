@@ -818,7 +818,9 @@ export function apply(ctx, config = {}) {
     const missContext = {
       bootChanged: !!prevRec && prevRec.boot !== _boot,
       modelChanged: !!prevRec && ((prevRec.provider ?? '') !== (provider ?? '') || (prevRec.model ?? '') !== (model ?? '')),
-      rewriteObserved: mutAt > (prevRec?.t ?? 0),
+      // R14 双修：mutAt>0 守卫（无 mut 时 0 >= 0 恒真误归因）+ >= 含同毫秒（Linux 快机上
+      // mut 与上一条遥测同 ms，严格 > 会漏归因——CI 实测）
+      rewriteObserved: mutAt > 0 && mutAt >= (prevRec?.t ?? 0),
       recentFoldAt: foldAt,
       prevT: prevRec?.t,
       prevEstFinal: prevRec?.estBy,
