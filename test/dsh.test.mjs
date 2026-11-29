@@ -688,14 +688,15 @@ test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok
   const dir = mkdtempSync(join(tmpdir(), 'wj-m510-'));
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
-    ctx.compaction = { compactRegion: async () => ({ ok: true }) };
+    const bridgeCalls = [];
+    ctx.compaction = { compactRegion: async (start, end) => { bridgeCalls.push([start, end]); return { ok: true }; } };
     apply(ctx, { dir, shadowMode: false });
     // 30 条消息：前 10 条各 30K（toFold=300K → 4 批 3+3+3+1），后 20 条小 tok（保尾）
     for (let i = 1; i <= 30; i++) {
       eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i,
         data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 10 ? 30_000 : 10 } });
     }
-    // 真实水位止血：fresh 观测 190K/usable ≈ 99% → emergency
+    // 真实水位止血：fresh 观测 190K/usable ≈ 158.6% → emergency（R9-P3-4 注释数学修正）
     ctx._wj._lastRealInput.set('s1', { input: 190_000, t: Date.now() });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1 } });
     const wj = ctx._wj.getOrCreate('s1').wj;
@@ -712,6 +713,30 @@ test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok
     assert.ok(!active.includes('u01') && !active.includes('u10'), '最老 10 条已折叠');
     // 汇总日志
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('自动折叠汇总：10 条消息 → 4 块')), '汇总日志在');
+    // R9-P3-4：批号 summary + 每批桥接（串行链 settle 后 4 次，各批 seqSpan）
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('（批 1/4）')), '批号 summary 日志在');
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(bridgeCalls, [[1, 3], [4, 6], [7, 9], [10, 10]], '每批独立桥接、各批 seqSpan（串行链）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.10：单批路径——toFold ≤100K 保持单块，summary 无批号（R9-P3-4）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-m510b-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i === 1 ? 50_000 : 10 } });
+    }
+    ctx._wj._lastRealInput.set('s1', { input: 200_000, t: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1 } });
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    assert.equal(wj.ledger.listBlocks().length, 1, 'toFold 50K ≤100K → 单批单块');
+    const meta = wj.blocks.readBlockMeta('b1');
+    assert.ok(meta.summary.includes('最老的 5 条'), '单批 summary 无批号（n=toFold 长度 5）');
+    assert.ok(!meta.summary.includes('/'), '无 x/y 批号标记');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

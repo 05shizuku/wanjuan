@@ -415,6 +415,9 @@ this._lastWindow = new Map(); // v0.9.0-m5.9：会话最近解析窗口（切窗
         // 同进程内 in-flight 的桥接 at 是新鲜的，仍受保护。
         const stAt = bridgeStatus?.[b.id]?.at ?? 0;
         if (Date.now() - stAt < 3 * 60 * 1000) { out.push(`${b.id}: 桥接进行中（${Math.round((Date.now() - stAt) / 1000)}s），跳过`); continue; }
+        // R9-P2-1：分批串行链活跃期（inFlight>0 覆盖整链，批间仅微任务间隙）豁免僵尸判定——
+        // 多批装填时 pending 'at' 停在装填时刻、等 thunk 开跑，非僵尸（误判会并发 compactRegion）
+        if ((this._bridgeInFlight ?? 0) > 0) { out.push(`${b.id}: pending 超时但折叠链在途（inFlight），豁免僵尸判定`); continue; }
         out.push(`${b.id}: pending 超时（僵尸），按 failed 重试`);
       }
       if (st0 === 'failed') {
@@ -1484,6 +1487,7 @@ export function apply(ctx, config = {}) {
             if (!realFresh) plugin.pushLog('log', '[水位] emergency 触发时无 30 分钟内真实观测（账面口径），按保守方向仍折叠');
           } catch {}
           const toFold = byTime.slice(0, byTime.length - TAIL_RETENTION);
+          let foldSeq = Promise.resolve(); // R9-P3-1：链在 try 外声明——部分失败也保持 foldBridge 排队（autoReconcile 不抢跑）
           try {
             // 关键：按显式 id 列表折叠。传 range 端点在 UUID id 下会按字典序
             // 折出一段随机邻域，保尾 20 条完全不成立。
@@ -1492,10 +1496,11 @@ export function apply(ctx, config = {}) {
             // 开始；每批独立块 + 独立桥接（桥接串行链，防宿主并发压缩锁冲突）。
             // 边界：单条消息 tok 超 100K 时独立成批（消息不可拆，批可超上限）。
             const FOLD_BATCH_TOK = 100_000;
+            const FOLD_BATCH_MAX_MSGS = 5000; // R9-P2-2：0-tok 消息可堆爆 4MB meta 保险丝——条数第二维度（低于 2 万 stubs 保险丝）
             const batches = [];
             let curBatch = [], curTok = 0;
             for (const m of toFold) {
-              if (curBatch.length > 0 && curTok + (m.tok || 0) > FOLD_BATCH_TOK) { batches.push(curBatch); curBatch = []; curTok = 0; }
+              if (curBatch.length > 0 && (curTok + (m.tok || 0) > FOLD_BATCH_TOK || curBatch.length >= FOLD_BATCH_MAX_MSGS)) { batches.push(curBatch); curBatch = []; curTok = 0; }
               curBatch.push(m); curTok += (m.tok || 0);
             }
             if (curBatch.length > 0) batches.push(curBatch);
@@ -1503,7 +1508,7 @@ export function apply(ctx, config = {}) {
             let foldSeq = Promise.resolve();
             for (const [bi, batch] of batches.entries()) {
               const summary = batches.length > 1
-                ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠最老 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。`
+                ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。` // R9-P3-5：批 2+ 非最老，去掉「最老」歧义
                 : `【万卷引擎自动折叠】水位已达 ${(usageRatio * 100).toFixed(1)}%，最老的 ${n} 条消息已折叠为本摘要；如需原文可用 wj_decompress 恢复。`;
               // v0.6.12：折叠前算好宿主 seq 跨度，随 fold 事件入账（审计可追溯）
               const bSeqs = batch.map((m) => m.seq).filter((x) => typeof x === 'number');
@@ -1517,13 +1522,14 @@ export function apply(ctx, config = {}) {
               });
               plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${batch.length} 条消息${batches.length > 1 ? `（批 ${bi + 1}/${batches.length}）` : ''}。`);
               plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
-              // v0.9.0-m5.10（分批竞态实测修复）：批间桥接由 thunk 延迟发起——立即为每批标
-              // pending，防冷启动补桥在「批 1 已 pending、批 2 未发起」窗口重复桥接（探针实证 b2 双桥）
-              markBridge(sessionId, blockId, 'pending');
               if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
               // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）
               const seqs = batch.map((m) => m.seq).filter((s) => typeof s === 'number');
               if (seqs.length > 0) {
+                // v0.9.0-m5.10（分批竞态实测修复 + R9-P3-2）：装填后立即标 pending（防冷启动补桥在
+                // 「批 1 已 pending、批 2 未发起」窗口重复桥接，探针实证 b2 双桥）；无 seq 批不标
+                //（无锚永不被桥接，留 pending 只会永恒悬挂）
+                markBridge(sessionId, blockId, 'pending');
                 const lo = seqs.reduce((a, b) => (a < b ? a : b)), hi = seqs.reduce((a, b) => (a > b ? a : b)); // reduce 防栈溢出
                 // 桥接串行链：thunk 延迟调用（前一批 settle 后才发起下一批）——
                 // 直接调用会同步并发多个 compactRegion，撞宿主压缩锁
@@ -1534,9 +1540,10 @@ export function apply(ctx, config = {}) {
               }
             }
             if (batches.length > 1) plugin.pushLog('log', `自动折叠汇总：${n} 条消息 → ${batches.length} 块（每批 srcTok ≤ 100K）。`);
-            foldBridge = foldSeq; // 单批=原桥接 promise（经链包装等价）；多批=串行桥接链——autoReconcile 据此排队
           } catch (err) {
             plugin.pushLog('error', `自动折叠失败: ${err.message}`);
+          } finally {
+            foldBridge = foldSeq; // R9-P3-1：部分失败也保持链排队（赋值移入 finally）
           }
         } else if (wmAction === 'nudge') { // v0.9.0-m5.3：≥80%（阈值单点化于 gate.mjs）
           // M5.2：结构化 nudge 产出。80% 水位触发（Gate 的 growth 门留给 L2；
