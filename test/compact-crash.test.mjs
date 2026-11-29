@@ -7,9 +7,11 @@
 // 第 6 轮 enrichFromRaw 提供 raw 回灌路径）。「一致」指投影字段一致，非内存逐字节等价。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, mkdirSync, renameSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, mkdirSync, renameSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { Store } from '../src/store.mjs';
 import { Ledger } from '../src/ledger.mjs';
 import { BlocksManager } from '../src/blocks.mjs';
@@ -117,6 +119,38 @@ test('compact 混合态收敛：快照三轴跨归档中断存活（fold 快照�
     assert.equal(stub.ev.tok, 120, '混合态重放后快照 tok 仍回填');
     assert.equal(stub.ev.seq, 41, '混合态重放后快照 seq 仍回填');
     assert.deepEqual(l2.getDegraded(), [], '零降级');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ===== v0.9.0-m5.11（B-P2-3 终章）：fork-kill 真实崩溃注入 =====
+
+test('fork-kill：compact 归档中途真实进程死亡 → 重放收敛（B-P2-3 终章）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-cc-fork-'));
+  const childPath = fileURLToPath(new URL('../tools/crash-child.mjs', import.meta.url));
+  try {
+    const child = fork(childPath, [dir, 'mid-archive'], { stdio: 'inherit' });
+    const code = await new Promise((resolve) => child.on('exit', (code, signal) => resolve(code ?? signal)));
+    assert.equal(code, 9, '子进程在归档中途退出（模拟真实崩溃）');
+    assert.ok(existsSync(join(dir, 'ledger.0000.jsonl')), '0000 已写');
+    assert.ok(existsSync(join(dir, 'archive')), '部分归档已发生（中断点成立）');
+
+    const store = new Store({ dir });
+    const ledger = new Ledger({ store });
+    const pre = JSON.parse(readFileSync(join(dir, 'pre-state.json'), 'utf8'));
+
+    // 重放状态 = 压缩前状态（子进程落盘的基准，逐字段）
+    const after = [...ledger.messages.entries()]
+      .map(([id, m]) => ({ id, status: m.status, tok: m.status === 'evicted' ? null : (m.ev.tok ?? null), at: m.status === 'evicted' ? null : (m.ev.at ?? null), seq: m.status === 'evicted' ? null : (m.ev.seq ?? null), mutatedAt: m.status === 'evicted' ? null : (m.ev.mutatedAt ?? null) }))
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    assert.deepEqual(after, pre.messages, '真实崩溃后消息状态逐字段收敛（含快照三轴与 mut 值）');
+    const afterBlocks = [...ledger.blocks.entries()].map(([id, b]) => ({ id, tier: b.tier, srcTok: b.srcTok, sumTok: b.sumTok, ids: b.ids ?? null })).sort((a, b) => (a.id < b.id ? -1 : 1));
+    assert.deepEqual(afterBlocks, pre.blocks, '块结构收敛');
+    assert.deepEqual(ledger.getDegraded(), [], '零降级');
+    assert.deepEqual(store.getDegraded(), [], 'store 层零坏行');
+    ledger.assertInvariants();
+    // 收敛后新写入正常
+    ledger.recordMsg({ id: 'm31', tok: 310, at: 31, seq: 31, content: 'post-crash' });
+    assert.ok(ledger.getActiveMessages().some((m) => m.id === 'm31'), '崩溃恢复后追加正常');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

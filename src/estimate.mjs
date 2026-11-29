@@ -60,10 +60,15 @@ export class Estimator {
     this.calibFile = path;
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8'));
+      // v0.9.0-m5.11（B-P1-1 收尾）：双格式兼容——wrapped {version, records}（m5.11 起写入，
+      // version 为未来迁移入口）与 legacy 裸 map（旧版写入）都可读
+      const entries = (raw && typeof raw === 'object' && raw.version !== undefined && raw.records && typeof raw.records === 'object')
+        ? Object.entries(raw.records)
+        : Object.entries(raw ?? {});
       // v0.9.0-m5.6（复审 B-P1-1，P1）：逐条形状校验——坏条目（khatObserved 非有限数 /
       // n 非非负整数）曾直接入表 → getKhat 返回 undefined → estFinal=NaN → fits 恒 false
       // 水位永久失效，且 NaN 会被 observeUsage 回写持久化、重启不自愈。
-      for (const [k, rec] of Object.entries(raw)) {
+      for (const [k, rec] of entries) {
         // v0.9.0-m5.6 复审 R-P2-1：范围校验——持久化值必来自写入侧 [0.5, 5.0] 钳制域，
         // 域外（手编/外部污染）= 垃圾：k̂=1e-300 会让 estFinal≈1 → 水位永不触发（溢出风险方向）
         // 且零 degraded 信号。形状+范围双查，域外一律丢弃回先验。
@@ -121,8 +126,8 @@ export class Estimator {
     if (this.calibFile && !this.readOnly && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000) {
       this._calibLastSave = Date.now();
       try {
-        const obj = {};
-        for (const [k, v] of this.calib) obj[k] = v;
+        const obj = { version: 1, records: {} }; // v0.9.0-m5.11（B-P1-1）：wrapped 格式落盘（version 为迁移入口）
+        for (const [k, v] of this.calib) obj.records[k] = v;
         const tpath = this.calibFile + '.tmp';
         writeFileSync(tpath, JSON.stringify(obj), 'utf8');
         renameSync(tpath, this.calibFile);
