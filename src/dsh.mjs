@@ -652,7 +652,7 @@ function buildTools(plugin) {
         let lockLine = '';
         try {
           const lk = plugin._lock;
-          lockLine = `本实例：readOnly=${plugin.readOnly}${plugin.shadowMode ? '，shadowMode=true' : ''}${lk ? `，根锁=${lk.acquired ? '已持有' : '未持有'}` : '，根锁状态未知'}${plugin.readOnly && lk?.reason ? `（${lk.reason}）` : ''}`;
+          lockLine = `本实例：readOnly=${plugin.readOnly}${plugin.shadowMode ? '，shadowMode=true' : ''}${lk ? `，根锁=${lk.acquired ? '已持有' : '未持有'}` : '，根锁状态未知'}${plugin.readOnly && lk?.reason ? `（${String(lk.reason).replace(/\r?\n/g, ' ')}）` : ''}`; // 复审 R8-P3-4：reason 清洗换行防破版式
         } catch {}
         return `万卷报告：${lockLine}\nrequests.jsonl 累计 ${total} 条${span}${warn}。${logTail}${deepLog}${monthly}`;
       }
@@ -1393,6 +1393,7 @@ export function apply(ctx, config = {}) {
         // 注意：Estimator 没有 estRaw 方法（那是 estimate() 返回值的字段）；
         // 且宿主消息 id 是 UUID，字典序≠时间序（2026-11-14 实测），必须按 at 排出真实时间序。
         const activeMsgs = wj.ledger.getActiveMessages();
+        // 已知盲区（复审 R8-P3-2）：≤20 条的会话不建切窗基线、不预警——小会话跨量级切窗损失小，设计可接受
         if (activeMsgs.length <= TAIL_RETENTION) return;
         const byTime = [...activeMsgs].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 
@@ -1418,16 +1419,26 @@ export function apply(ctx, config = {}) {
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
           : (est.window && est.window > 0 ? est.window : CONTEXT_WINDOW);
-        // v0.9.0-m5.9（模型自适应待办兑现）：切窗主动预警——窗口收缩 >25% 大声告知
+        // v0.9.0-m5.9（模型自适应待办兑现；R8-P2-1 修复）：切窗主动预警——窗口收缩 >25% 大声告知
         // （README 已知局限：跨量级切窗首轮可能全量折叠，建议开新会话）。
-        // 来源守卫：只对比「宿主注册表解析值」——解析失败回退 128K 兜底不构成真实收缩（防误报）
+        // 基线生命周期：_lastWindow 只存「最后已知宿主解析值」（lastHostWindow）——
+        // fallback turn（解析失败走内置表/兜底）不洗基线，恢复 host 后仍与最后已知基线比较
+        //（修 fallback 中间态覆盖基线 → 真实收缩漏报）。fallback 链为 estimator 内置模型表
+        // → 128K 最后兜底（R8-P3-5 口径修正）。
         try {
           const windowSource = (typeof hostWindow === 'number' && hostWindow > 0) ? 'host' : 'fallback';
-          const prevWin = plugin._lastWindow?.get(sessionId);
-          if (prevWin?.source === 'host' && windowSource === 'host' && prevWin.window > 0 && window > 0 && window < prevWin.window * 0.75) {
-            plugin.pushLog('warn', `⚠️ 切窗预警：会话窗口从 ${prevWin.window} 收缩到 ${window}（${provider || '?'}/${model || '?'}）——跨量级切换建议开新会话（首轮可能全量折叠，见 README 已知局限）`);
+          const prev = plugin._lastWindow?.get(sessionId);
+          if (windowSource === 'host') {
+            const baseline = prev?.lastHostWindow;
+            if (Number.isFinite(baseline) && baseline > 0 && window < baseline * 0.75) {
+              plugin.pushLog('warn', `⚠️ 切窗预警：会话窗口从 ${baseline} 收缩到 ${window}（${provider || '?'}/${model || '?'}）——跨量级切换建议开新会话（首轮可能全量折叠，见 README 已知局限）`);
+            } else if (Number.isFinite(baseline) && baseline > 0 && window > baseline * 1.33) {
+              plugin.pushLog('log', `切窗恢复：会话窗口从 ${baseline} 扩大到 ${window}——收缩预警解除（R8-P3-1）`);
+            }
+            plugin._lastWindow?.set(sessionId, { lastHostWindow: window });
+          } else if (!prev) {
+            plugin._lastWindow?.set(sessionId, { lastHostWindow: undefined }); // 占位，不洗基线
           }
-          (plugin._lastWindow ?? new Map()).set(sessionId, { window, source: windowSource });
         } catch {}
         // 用 estFinal（k̂ 校准 + 5% 偏置）做水位，比 estRaw 更保守
         // P1-A：分母减去 output reserve，与 estimator.fits 语义对齐（否则折叠偏晚约 output×0.95）
@@ -1476,27 +1487,54 @@ export function apply(ctx, config = {}) {
           try {
             // 关键：按显式 id 列表折叠。传 range 端点在 UUID id 下会按字典序
             // 折出一段随机邻域，保尾 20 条完全不成立。
-            const n = toFold.length;
-            const summary = `【万卷引擎自动折叠】水位已达 ${(usageRatio * 100).toFixed(1)}%，最老的 ${n} 条消息已折叠为本摘要；如需原文可用 wj_decompress 恢复。`;
-            // v0.6.12：折叠前算好宿主 seq 跨度，随 fold 事件入账（审计可追溯）
-            const foldSeqs = toFold.map((m) => m.seq).filter((x) => typeof x === 'number');
-            const foldSeqSpan = foldSeqs.length ? [foldSeqs.reduce((a, b) => (a < b ? a : b)), foldSeqs.reduce((a, b) => (a > b ? a : b))] : undefined; // v0.7.7 P1-3(D)：reduce 防栈溢出
-            const blockId = wj.compressor.compress({
-              ids: toFold.map((m) => m.id),
-              seqSpan: foldSeqSpan,
-              summary,
-              // 摘要自身的 token 成本（此前漏传，块元数据 sumTok 恒为 0）
-              sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
-            });
-            plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${n} 条消息。`);
-            plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
-            if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
-            // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉
-            const seqs = toFold.map((m) => m.seq).filter((s) => typeof s === 'number');
-            if (seqs.length > 0) {
-              const lo = seqs.reduce((a, b) => (a < b ? a : b)), hi = seqs.reduce((a, b) => (a > b ? a : b)); // v0.7.7 P1-3(D)：reduce
-              foldBridge = tryHostCompaction(a0, lo, hi, blockId, sessionId);
+            // v0.9.0-m5.10（模型自适应待办）：分批折叠——单批 srcTok ≤ 100K，避免巨型单块
+            //（raw 文件过大 + 宿主单次 compactRegion 跨度超大易超窗口/超时）。批序从最老
+            // 开始；每批独立块 + 独立桥接（桥接串行链，防宿主并发压缩锁冲突）。
+            // 边界：单条消息 tok 超 100K 时独立成批（消息不可拆，批可超上限）。
+            const FOLD_BATCH_TOK = 100_000;
+            const batches = [];
+            let curBatch = [], curTok = 0;
+            for (const m of toFold) {
+              if (curBatch.length > 0 && curTok + (m.tok || 0) > FOLD_BATCH_TOK) { batches.push(curBatch); curBatch = []; curTok = 0; }
+              curBatch.push(m); curTok += (m.tok || 0);
             }
+            if (curBatch.length > 0) batches.push(curBatch);
+            const n = toFold.length;
+            let foldSeq = Promise.resolve();
+            for (const [bi, batch] of batches.entries()) {
+              const summary = batches.length > 1
+                ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠最老 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。`
+                : `【万卷引擎自动折叠】水位已达 ${(usageRatio * 100).toFixed(1)}%，最老的 ${n} 条消息已折叠为本摘要；如需原文可用 wj_decompress 恢复。`;
+              // v0.6.12：折叠前算好宿主 seq 跨度，随 fold 事件入账（审计可追溯）
+              const bSeqs = batch.map((m) => m.seq).filter((x) => typeof x === 'number');
+              const bSpan = bSeqs.length ? [bSeqs.reduce((a, b) => (a < b ? a : b)), bSeqs.reduce((a, b) => (a > b ? a : b))] : undefined; // reduce 防栈溢出
+              const blockId = wj.compressor.compress({
+                ids: batch.map((m) => m.id),
+                seqSpan: bSpan,
+                summary,
+                // 摘要自身的 token 成本（此前漏传，块元数据 sumTok 恒为 0）
+                sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
+              });
+              plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${batch.length} 条消息${batches.length > 1 ? `（批 ${bi + 1}/${batches.length}）` : ''}。`);
+              plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
+              // v0.9.0-m5.10（分批竞态实测修复）：批间桥接由 thunk 延迟发起——立即为每批标
+              // pending，防冷启动补桥在「批 1 已 pending、批 2 未发起」窗口重复桥接（探针实证 b2 双桥）
+              markBridge(sessionId, blockId, 'pending');
+              if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
+              // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）
+              const seqs = batch.map((m) => m.seq).filter((s) => typeof s === 'number');
+              if (seqs.length > 0) {
+                const lo = seqs.reduce((a, b) => (a < b ? a : b)), hi = seqs.reduce((a, b) => (a > b ? a : b)); // reduce 防栈溢出
+                // 桥接串行链：thunk 延迟调用（前一批 settle 后才发起下一批）——
+                // 直接调用会同步并发多个 compactRegion，撞宿主压缩锁
+                foldSeq = foldSeq.then(() => {
+                  const br = tryHostCompaction(a0, lo, hi, blockId, sessionId);
+                  return br ?? Promise.resolve();
+                });
+              }
+            }
+            if (batches.length > 1) plugin.pushLog('log', `自动折叠汇总：${n} 条消息 → ${batches.length} 块（每批 srcTok ≤ 100K）。`);
+            foldBridge = foldSeq; // 单批=原桥接 promise（经链包装等价）；多批=串行桥接链——autoReconcile 据此排队
           } catch (err) {
             plugin.pushLog('error', `自动折叠失败: ${err.message}`);
           }

@@ -230,7 +230,7 @@ test('M3 水位：超过 95% 自动折叠最老消息并保尾 20 条', () => {
       data: { turn: 1, reason: { kind: 'completed' } },
     });
 
-    assert.equal(wj.ledger.blocks.size, 1);
+    assert.equal(wj.ledger.blocks.size, 2, '150K > 100K → 分批折叠为 2 块（90K+60K，v0.9.0-m5.10）');
     const folded = [...wj.ledger.messages.values()].filter(m => m.status === 'folded');
     const active = [...wj.ledger.messages.values()].filter(m => m.status === 'active');
     assert.equal(folded.length, 5);
@@ -285,17 +285,18 @@ test('M3.5：折叠后桥接宿主 compaction（compactRegion 以 seq 区间调�
       data: { turn: 1, reason: { kind: 'completed' } },
     });
 
-    // 账本折叠立即发生：最老 5 条折叠、保尾 20 条
+    // 账本折叠立即发生：最老 5 条折叠（150K → 分批 2 块）、保尾 20 条
     const { wj } = ctx._wj.getOrCreate('s1');
-    assert.equal(wj.ledger.blocks.size, 1);
+    assert.equal(wj.ledger.blocks.size, 2);
     const folded = [...wj.ledger.messages.values()].filter(m => m.status === 'folded');
     assert.equal(folded.length, 5);
 
-    // 桥接是 fire-and-forget，等微任务清空后再断言
+    // 桥接是 fire-and-forget（分批串行链），等微任务清空后再断言
     await new Promise((r) => setImmediate(r));
-    assert.equal(compactionCalls.length, 1);
-    // 区间 = 被折 5 条消息的 seq 跨度（u01..u05 → seq 1..5）
-    assert.deepEqual(compactionCalls[0].slice(0, 2), [1, 5]);
+    assert.equal(compactionCalls.length, 2, '每批独立桥接（串行链共 2 次）');
+    assert.deepEqual(compactionCalls.map((c) => [c[0], c[1]]), [[1, 3], [4, 5]], '批 seq 区间 [1-3]/[4-5]');
+    // 区间 = 各批被折消息的 seq 跨度（批 1 = u01..u03 → seq 1..3；分批后不再有全跨度单调用）
+    assert.deepEqual(compactionCalls[0].slice(0, 2), [1, 3]);
     // 宿主契约：第三参必须是 agent 包装 { session, options }（裸 Session 会抛 reading 'surface'）
     assert.ok(compactionCalls[0][2]?.session, 'agent 包装应含 session');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -319,7 +320,7 @@ test('M3.5：宿主 compaction 缺失时折叠照常、不抛错', () => {
     }));
 
     const { wj } = ctx._wj.getOrCreate('s1');
-    assert.equal(wj.ledger.blocks.size, 1, '账本折叠不依赖宿主服务');
+    assert.equal(wj.ledger.blocks.size, 2, '账本折叠不依赖宿主服务（150K 分批 2 块）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -654,6 +655,66 @@ test('v0.9.0-m5.9：切窗主动预警——窗口收缩 >25% 大声告知（模
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('v0.9.0-m5.9：切窗基线生命周期——fallback 中间态不洗基线，恢复后收缩仍预警（R8-P2-1/P2-2）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-m59b-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 200_000, at: Date.now() });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `m${i}`, tok: 10 } });
+    }
+    eventHandlers['session/event']({
+      type: 'assistant/message', sessionId: 's1', seq: 26, time: 26,
+      data: { message: { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [] }, usage: { inputTokens: 100, cacheReadTokens: 0 } },
+    });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 99, data: { turn: 1 } }); // host 200K 建基线
+    // fallback 中间态（模拟解析失败：清缓存 → 走内置表/兜底，不洗基线）
+    ctx._wj._windowCache.delete('deepseek/deepseek-chat');
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 100, time: 100, data: { turn: 2 } });
+    assert.equal(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), false, 'fallback turn 不预警、不洗基线');
+    // 恢复 host 100K：与最后已知 host 基线 200K 比较 → 仍预警（R8-P2-1 漏报缺口闭合）
+    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 100_000, at: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 101, time: 101, data: { turn: 3 } });
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), '恢复 host 后真实收缩仍预警（基线未被 fallback 洗掉）');
+    // fallback→fallback 恒不预警
+    ctx._wj._windowCache.delete('deepseek/deepseek-chat');
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 102, time: 102, data: { turn: 4 } });
+    assert.equal(ctx._wj.logs.filter((l) => l.msg.includes('切窗预警')).length, 1, 'fallback turn 不产生新预警（总计仍 1 条）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok ≤100K，保尾 20 条不动（模型自适应待办）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-m510-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    ctx.compaction = { compactRegion: async () => ({ ok: true }) };
+    apply(ctx, { dir, shadowMode: false });
+    // 30 条消息：前 10 条各 30K（toFold=300K → 4 批 3+3+3+1），后 20 条小 tok（保尾）
+    for (let i = 1; i <= 30; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 10 ? 30_000 : 10 } });
+    }
+    // 真实水位止血：fresh 观测 190K/usable ≈ 99% → emergency
+    ctx._wj._lastRealInput.set('s1', { input: 190_000, t: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1 } });
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    const blocks = wj.ledger.listBlocks();
+    assert.equal(blocks.length, 4, `应拆 4 批（3+3+3+1），实际 ${blocks.length}`);
+    for (const b of blocks) {
+      assert.ok(b.srcTok <= 100_000, `每批 srcTok ≤100K（实际 ${b.srcTok}）`);
+    }
+    assert.deepEqual(blocks.map((b) => b.srcTok), [90_000, 90_000, 90_000, 30_000], '批边界：贪心装填 3 条/批');
+    // 保尾 20 条：u11..u30 仍活跃
+    const active = wj.ledger.getActiveMessages().map((m) => m.id);
+    assert.equal(active.length, 20, '保尾 20 条不动');
+    assert.ok(active.includes('u11') && active.includes('u30'), '尾部消息保持活跃');
+    assert.ok(!active.includes('u01') && !active.includes('u10'), '最老 10 条已折叠');
+    // 汇总日志
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('自动折叠汇总：10 条消息 → 4 块')), '汇总日志在');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('v0.9.0-m5.9：wj_report 暴露实例状态（readOnly/根锁/原因——P0 静默只读教训闭环）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-m59-report-'));
   try {
@@ -735,14 +796,15 @@ test('v0.6.4：turn/end 自动补桥——不与折叠桥接重复、限流、�
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1, reason: { kind: 'completed' } } });
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1, '折叠桥接 + 链式补桥只应产生一次宿主调用');
+    assert.equal(calls, 2, '分批折叠 → 每批一次桥接（串行链共 2 次）');
     assert.equal(ctx._wj._bridgeStatus.b1.status, 'ok', '补桥应把块标记为 ok');
+    assert.equal(ctx._wj._bridgeStatus.b2.status, 'ok', '第二块同样 ok');
     // 限流：立刻再触发 turn/end（补一条消息让水位分支运行）不应再调宿主
     eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 100, time: 10000,
       data: { id: 'u100', role: 'user', content: 'x', tok: 10 } });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 101, time: 10001, data: { turn: 2, reason: { kind: 'completed' } } });
     await new Promise((r) => setImmediate(r));
-    assert.equal(calls, 1, '10 分钟限流内不应重复补桥');
+    assert.equal(calls, 2, '10 分钟限流内不应重复补桥');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

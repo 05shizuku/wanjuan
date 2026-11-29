@@ -2,7 +2,7 @@
 
 > 读书破万卷。上下文像卷轴一样一折一折收起来，需要时再展开。
 
-[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-261%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
+[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-263%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
 
 **万卷** 是一个为 LLM 宿主（如 DeepSeek Harness）设计的**上下文压缩内核**。纯原生 Node.js ESM（>= 20），运行时零第三方依赖（唯一例外：Config schema 复用宿主同款 `@deepseek-ai/schemastery`，仅声明用，v0.9.0-m5.4a），以事件溯源（Event Sourcing）与「前缀纪律」为根基，解决长对话场景下的窗口爆炸与 KV 缓存失效问题。
 
@@ -89,7 +89,7 @@ flowchart TB
 - **桥接超时兜底**：宿主摘要挂死 180s（`bridgeTimeoutMs` 可调）转瞬态失败，不永久阻塞手动路径。
 - **自包含依赖**：bundle patch 自动启用宿主 `compaction-basic`（纯 ASCII patch 文件，防编码事故），安装即完整。
 - **启动环境探针**：压缩服务缺失时启动即大字报警，绝不静默待机。
-- **防弹测试**：261 个自动化测试用例（含大量失败注入），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
+- **防弹测试**：263 个自动化测试用例（含大量失败注入），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
 - **账本 append 无 fsync 的取舍（v0.7.7 明示；v0.9.0-m5.9 权衡评估定案）**：断电最多丢尾部事件；块原文（raw）带 fsync 永远完整；重启后由指纹探针从宿主表面重建。评估（量级估算）：给每条 append 加 fsync ≈ 0.5-2ms/事件（10 万事件会话累积 50-200s 阻塞，不可接受），WAL 组提交可解但复杂度不成比例——现状四层各自匹配恢复语义（①账本 append 数据面：丢尾部→回溯重建兜底；②raw/meta/compact 原文面：已 fsync；③requests 遥测面：可丢；④wanjuan.log 审计面：可丢），维持现状。
 
 ## 🧩 已知未接线（预留模块）
@@ -103,7 +103,7 @@ flowchart TB
 | `nudge`（NudgeManager 类） | ✅ **v0.6.29 已接线**（M5.2 探针实证送达路径） | 80% 水位产出 → pre-step 注入模型 → `wj_compress` 命中即 accept / 未消费即 reject 降频；验收指标「主动压缩率 30%」观察中 |
 | `report.buildReport` | ✅ v0.6.19 已接线 | `wj_report` 现附完整月报段（命中率/责任归属/块统计；归因数值 M5 充实） |
 | `Observer` | ❌ **v0.9.0-m5.3 已删除**（薄壳被生产内联超越：k̂ 校准直连 estimator + baseline/degraded/持久化） | — |
-| **v0.7 模型自适应**（进行中） | 复审推演沉淀 + 模块审计 | ✅ 已交付：baseline 附加量模型（estFinal = estRaw × k̂ × 1.05，baseline 在水位处加法吸收）· M5.1 指纹精确驱逐（不在表面且宿主已推进到其后，零误驱逐）· 启动回溯入账（surface 反向重建，幂等）· 超窗口桥接降级 skip · host-bootstrap 归因类别 · Math.min(...spread)→reduce 防栈溢出 · compress at=0 时间锚修正 · **orphan-mut degrade（v0.9.0-m5.9）** · **fsync 权衡评估定案（v0.9.0-m5.9，见「已知局限」）**。⏳ 待办：切窗主动预警 · 分批折叠（每批 ≤100K） |
+| **v0.7 模型自适应**（进行中） | 复审推演沉淀 + 模块审计 | ✅ 已交付：baseline 附加量模型（estFinal = estRaw × k̂ × 1.05，baseline 在水位处加法吸收）· M5.1 指纹精确驱逐（不在表面且宿主已推进到其后，零误驱逐）· 启动回溯入账（surface 反向重建，幂等）· 超窗口桥接降级 skip · host-bootstrap 归因类别 · Math.min(...spread)→reduce 防栈溢出 · compress at=0 时间锚修正 · **orphan-mut degrade（v0.9.0-m5.9）** · **fsync 权衡评估定案（v0.9.0-m5.9，见「已知局限」）**。✅ **模型自适应待办全部交付（v0.9.0-m5.9/m5.10：切窗主动预警 · 分批折叠每批 ≤100K · orphan-mut degrade · fsync 权衡评估）** |
 
 `classifyMiss` 归因分类 v0.9.0-m5.7 已扩展至九类：预期内 `new / compress-repay`；异常侧确定性信号 `restart / switch-model / rewrite` + 启发式 `ttl-suspect / abort` + 形态归因 `host-bootstrap / provider-miss / unattributed`（月报新增环境桶承接 restart/abort）。`seam` 探针依赖宿主 wire 层字节分歧检测，仍为宿主协同项（与 ADR-25 摘要模板注入口同清单）。
 
@@ -142,7 +142,7 @@ flowchart TB
 ```bash
 # 获取代码并自检
 git clone https://github.com/05shizuku/wanjuan.git
-cd wanjuan && npm test        # 预期 261 个用例全绿
+cd wanjuan && npm test        # 预期 263 个用例全绿
 
 # 挂进 DSH profile（junction/软链到 profile 的 node_modules）
 # Windows: mklink /J "<profile>\node_modules\wanjuan" "<本仓库>"
