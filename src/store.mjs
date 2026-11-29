@@ -127,6 +127,8 @@ export class Store {
     for (const ev of events) {
       if (ev.k === 'msg') messages.push(ev);
       else if (ev.k === 'mut') mutated.set(ev.id, ev);
+      // R13-P3-4 注记：同块多 fold（混合态）此处 last-write-wins——replay().blocks 的
+      // stubs/seqSpan 视图可能劣于 ledger 状态（生产只消费 .events；合并语义见 ledger._apply）
       else if (ev.k === 'fold') blocks.set(ev.block, ev);
       // v0.9.0-m5.6（复审 B-P2-2）：unfold 必须从 blocks 里删块——否则 replay().blocks 含已展开幽灵块。
       // 复审 R-P3-3 注记：虚拟父块无 fold 事件，blocks 无该键 → delete 本就 no-op，

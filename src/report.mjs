@@ -5,7 +5,7 @@ import { join } from 'node:path';
 function pct(x) { return (x * 100).toFixed(2) + '%'; }
 function tok(n) { return n >= 1_000_000 ? (n / 1_000_000).toFixed(2) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n); }
 
-export function buildReport({ dir, ledger, diagnoser }) {
+export function buildReport({ dir, rootDir, ledger, diagnoser }) {
   const summary = diagnoser.summarize();
   const active = ledger ? ledger.getActiveMessages() : [];
   const blocks = ledger ? ledger.listBlocks() : [];
@@ -20,7 +20,8 @@ export function buildReport({ dir, ledger, diagnoser }) {
   lines.push('== 万卷月报 ==');
   // v0.8.0 根锁：常驻锁状态行（复审建议项；周度哨兵观察点⑤）
   try {
-    const lk = JSON.parse(readFileSync(join(dir, 'wanjuan.lock'), 'utf8'));
+    // R13-P3-1：锁在数据根（rootDir），非会话目录——非 owner 会话此前恒报「根锁：无」
+    const lk = JSON.parse(readFileSync(join(rootDir ?? dir, 'wanjuan.lock'), 'utf8'));
     const ageMin = Math.round((Date.now() - (lk.at || 0)) / 60000);
     lines.push(`根锁：pid=${lk.pid}（${ageMin} 分钟前获取，第二实例将只读）`);
   } catch (e) {

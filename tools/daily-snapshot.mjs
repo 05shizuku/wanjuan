@@ -155,9 +155,11 @@ for (const s of top3) {
 // ---- 3. 新机制在岗证据：k̂ calib + 根锁 + 会话 baseline（两种目录形态都扫） ----
 console.log('[在岗证据]');
 try {
-  const c = JSON.parse(readFileSync(join(dir, 'models-calib.json'), 'utf8'));
-  const keys = Object.keys(c);
-  const sum = keys.reduce((s2, k) => s2 + (c[k].n ?? 0), 0);
+  const raw = JSON.parse(readFileSync(join(dir, 'models-calib.json'), 'utf8'));
+  // v0.9.0-m5.11：calib 为 wrapped {version, records}（兼容 legacy 裸 map）——审计子代理实证旧解析口径失真
+  const c = (raw && typeof raw === 'object' && raw.records && typeof raw.records === 'object') ? raw.records : raw;
+  const keys = Object.keys(c ?? {});
+  const sum = keys.reduce((s2, k) => s2 + (c[k]?.n ?? 0), 0);
   console.log(`  models-calib.json: ✓ ${keys.length} 个模型 / 共 ${sum} 样本（k̂ 持久化在岗）`);
 } catch { console.log('  models-calib.json: ✗ 不存在或不可读（k̂ 持久化未生效？）'); }
 try {

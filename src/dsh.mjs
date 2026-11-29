@@ -592,9 +592,13 @@ function buildTools(plugin) {
         let disc = '';
         try {
           const rawMsgs = wj.blocks.readRaw(args.blockId, blockRec?.rawRef || undefined, { tolerant: true }); // B-P2-9 裁决 + R13-P2-2 rawRef 对称
-          const { needed, filled } = wj.restorer.enrichFromRaw(rawMsgs);
+          wj.restorer.enrichFromRaw(rawMsgs);
           const badLines = wj.blocks.lastReadBadLines ?? 0;
-          if (needed > filled) disc = `；content 回灌 ${filled}/${needed}${badLines > 0 ? `（raw 有 ${badLines} 行损坏）` : ''}`; // R12-P3-2：部分成功披露
+          // R12-P3-2 + R13 深化：披露口径 = 块内恢复后仍缺 content 的条数——覆盖「坏行」与
+          // 「整行丢失」两种形态（enrichFromRaw 的 raw 作用域计数盖不住后者）
+          const missingContent = (Array.isArray(blockRec?.ids) ? blockRec.ids : [])
+            .filter((id) => { const mm = wj.ledger.messages.get(id); return mm && mm.status === 'active' && mm.ev.content === undefined; }).length;
+          if (missingContent > 0) disc = `；${missingContent} 条消息 content 未能回灌${badLines > 0 ? `（raw 有 ${badLines} 行损坏）` : ''}`;
           if (badLines > 0) plugin.pushLog('warn', `[unfold] 块 ${args.blockId} 的 raw 有 ${badLines} 行损坏（tolerant 跳过）——content 轴部分回灌`); // R13-P1-1：类外箭头无 this，必须用 plugin（原 this.pushLog 触发即 TypeError）
         } catch (e) {
           plugin.pushLog('log', `[unfold] content 回灌跳过（raw 不可读：${e.message}）——原文可达由 raw 归档兜底`); // R13-P1-1：同上
@@ -654,7 +658,7 @@ function buildTools(plugin) {
         // v0.6.19：月报接线（buildReport 终于上生产——命中率/责任归属/块统计）
         let monthly = '';
         try {
-          monthly = '\n\n' + buildReport({ dir: wj.dir, ledger: wj.ledger, diagnoser: wj.diagnoser });
+          monthly = '\n\n' + buildReport({ dir: wj.dir, rootDir: plugin.dir, ledger: wj.ledger, diagnoser: wj.diagnoser }); // R13-P3-1：锁读数据根
         } catch (e) { monthly = '\n\n月报生成失败：' + e.message; }
         // v0.9.0-m5.9（P0 静默只读教训闭环）：实例状态入报——readOnly/shadowMode/根锁/原因
         // 一个 report 就能发现「静默只读瘫痪」这类问题（第 1 轮 P0-1 的事故复盘）
@@ -1434,8 +1438,8 @@ export function apply(ctx, config = {}) {
         // fallback turn（解析失败走内置表/兜底）不洗基线，恢复 host 后仍与最后已知基线比较
         //（修 fallback 中间态覆盖基线 → 真实收缩漏报）。fallback 链为 estimator 内置模型表
         // → 128K 最后兜底（R8-P3-5 口径修正）。
+        const windowSource = (typeof hostWindow === 'number' && hostWindow > 0) ? 'host' : 'fallback'; // R13-P3-5：提升到 handler 级——emergency 诊断标复用
         try {
-          const windowSource = (typeof hostWindow === 'number' && hostWindow > 0) ? 'host' : 'fallback';
           const prev = plugin._lastWindow?.get(sessionId);
           if (windowSource === 'host') {
             const baseline = prev?.lastHostWindow;
@@ -1491,6 +1495,8 @@ export function apply(ctx, config = {}) {
             const realChk = plugin._lastRealInput?.get(sessionId);
             const realFresh = realChk && Date.now() - realChk.t < 30 * 60 * 1000 && Number.isFinite(realChk.input) && realChk.input > 0;
             if (!realFresh) plugin.pushLog('log', '[水位] emergency 触发时无 30 分钟内真实观测（账面口径），按保守方向仍折叠');
+            // R13-P3-5：窗口来自兜底口径时的诊断标（分母偏保守，对齐 realFresh 陈旧标）
+            if (windowSource === 'fallback') plugin.pushLog('log', '[水位] emergency 触发时窗口来自兜底口径（宿主注册表未解析/未知模型）——分母偏保守');
           } catch {}
           const toFold = byTime.slice(0, byTime.length - TAIL_RETENTION);
           let foldSeq = Promise.resolve(); // R9-P3-1：链在 try 外声明——部分失败也保持 foldBridge 排队（autoReconcile 不抢跑）
@@ -1511,7 +1517,6 @@ export function apply(ctx, config = {}) {
             }
             if (curBatch.length > 0) batches.push(curBatch);
             const n = toFold.length;
-            let foldSeq = Promise.resolve();
             for (const [bi, batch] of batches.entries()) {
               const summary = batches.length > 1
                 ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。` // R9-P3-5：批 2+ 非最老，去掉「最老」歧义

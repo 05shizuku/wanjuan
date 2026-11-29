@@ -1,7 +1,7 @@
 // test/dsh.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply, WanjuanPlugin } from '../src/dsh.mjs';
@@ -689,7 +689,7 @@ test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
     const bridgeCalls = [];
-    ctx.compaction = { compactRegion: async (start, end) => { bridgeCalls.push([start, end]); return { ok: true }; } };
+    ctx.compaction = { compactRegion: async (start, end) => { bridgeCalls.push([start, end, Date.now()]); return { ok: true }; } };
     apply(ctx, { dir, shadowMode: false });
     // 30 条消息：前 10 条各 30K（toFold=300K → 4 批 3+3+3+1），后 20 条小 tok（保尾）
     for (let i = 1; i <= 30; i++) {
@@ -698,6 +698,9 @@ test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok
     }
     // 真实水位止血：fresh 观测 190K/usable ≈ 158.6% → emergency（R9-P3-4 注释数学修正）
     ctx._wj._lastRealInput.set('s1', { input: 190_000, t: Date.now() });
+    // R13-P2-1：先让冷启动补桥链跑完（重置限流表），再过期满——链上 autoReconcile 才会真正执行
+    await new Promise((r) => setImmediate(r));
+    ctx._wj._lastAutoReconcileMap = new Map([['s1', Date.now() - 11 * 60 * 1000]]);
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1 } });
     const wj = ctx._wj.getOrCreate('s1').wj;
     const blocks = wj.ledger.listBlocks();
@@ -715,9 +718,18 @@ test('v0.9.0-m5.10：分批折叠——toFold 超 100K 拆多批，每批 srcTok
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('自动折叠汇总：10 条消息 → 4 块')), '汇总日志在');
     // R9-P3-4：批号 summary + 每批桥接（串行链 settle 后 4 次，各批 seqSpan）
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('（批 1/4）')), '批号 summary 日志在');
+    // R13-P2-1：过期限流槽——链 settle 后 autoReconcile 才执行（foldBridge 不被变量遮蔽架空）
+    ctx._wj._lastAutoReconcileMap = new Map([['s1', Date.now() - 11 * 60 * 1000]]);
+    const reconcileTs = [];
+    const origReconcile = ctx._wj._toolReconcile.bind(ctx._wj);
+    ctx._wj._toolReconcile = (...a) => { reconcileTs.push(Date.now()); return origReconcile(...a); };
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    assert.deepEqual(bridgeCalls, [[1, 3], [4, 6], [7, 9], [10, 10]], '每批独立桥接、各批 seqSpan（串行链）');
+    assert.deepEqual(bridgeCalls.map((c) => [c[0], c[1]]), [[1, 3], [4, 6], [7, 9], [10, 10]], '每批独立桥接、各批 seqSpan（串行链）');
+    const lastBridgeT = Math.max(...bridgeCalls.map((c) => c[2]));
+    assert.ok(reconcileTs.length > 0, '前置：过期限流槽后 autoReconcile 应执行');
+    const mapT = ctx._wj._lastAutoReconcileMap.get('s1');
+    assert.ok(mapT >= lastBridgeT, 'autoReconcile 应在串行链 settle 后才执行（R13-P2-1 变量遮蔽回归钉）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -757,6 +769,74 @@ test('v0.9.0-m5.9：wj_report 暴露实例状态（readOnly/根锁/原因——P
     const text2 = out2?.content?.[0]?.text ?? String(out2);
     assert.ok(text2.includes('readOnly=true'), '只读实例 readOnly=true 可见');
     assert.ok(text2.includes('父路径'), '只读原因可见（P0-1 事故一个 report 即可发现）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R13-P1-1：wj_unfold 工具层异常支路——raw 坏行不崩且披露部分回灌', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-p1-'));
+  try {
+    const { ctx, eventHandlers, registered } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 2; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `c${i}`, tok: 10 } });
+    }
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    wj.compressor.compress({ ids: ['u1', 'u2'], summary: 's' });
+    wj.ledger.compactNow(); // 物化 stub（快照三有无 content）——整行丢失披露的前置状态
+    const rawPath = join(dir, 'block.b1.raw.jsonl');
+    const lines = readFileSync(rawPath, 'utf8').split('\n');
+    lines[1] = '{坏行'; // 替换 u2 的行（整行丢失形态——披露口径的覆盖目标）
+    writeFileSync(rawPath, lines.join('\n'), 'utf8');
+    const unfold = registered.find((d) => d.name === 'wj_unfold');
+    const out = await unfold.handler({ blockId: 'b1' });
+    const text = out?.content?.[0]?.text ?? String(out);
+    assert.ok(text.includes('已恢复'), 'unfold 本体成功（不再 TypeError 报错）');
+    assert.ok(text.includes('content 未能回灌'), '整行丢失形态披露可见（R13 深化）');
+    assert.ok(text.includes('1 条消息'), '缺失计数为 1');
+    assert.ok(!text.includes('执行失败'), '无 TypeError 冒泡（R13-P1-1）');
+    assert.equal(wj.ledger.messages.get('u1').ev.content, 'c1', '好行消息正常回灌');
+    assert.equal(wj.ledger.messages.get('u2').ev.content, undefined, '坏行消息 content 确实缺失（披露对应真实状态）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R13-P1-1：wj_unfold 工具层异常支路——raw 缺失不崩（RAW_MISSING 走 catch 日志）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-p1b-'));
+  try {
+    const { ctx, eventHandlers, registered } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 2; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `c${i}`, tok: 10 } });
+    }
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    wj.compressor.compress({ ids: ['u1'], summary: 's' });
+    rmSync(join(dir, 'block.b1.raw.jsonl'), { force: true });
+    const unfold = registered.find((d) => d.name === 'wj_unfold');
+    const out = await unfold.handler({ blockId: 'b1' });
+    const text = out?.content?.[0]?.text ?? String(out);
+    assert.ok(text.includes('已恢复'), 'unfold 本体成功（recordUnfold 已提交，不再报错）');
+    assert.ok(!text.includes('执行失败'), '无 TypeError 冒泡（R13-P1-1）');
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('回灌跳过')), 'RAW_MISSING 走 catch 日志（不静默）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('R13-P2-2：wj_unfold 回灌尊重块 rawRef（与 decompress 双入口对称）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-rawref-'));
+  try {
+    const { ctx, eventHandlers, registered } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 2; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `c${i}`, tok: 10 } });
+    }
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    wj.compressor.compress({ ids: ['u1', 'u2'], summary: 's' });
+    // 模拟历史非默认命名 rawRef：raw 挪走 + 账本块记录改指向
+    renameSync(join(dir, 'block.b1.raw.jsonl'), join(dir, 'block.custom.raw.jsonl'));
+    wj.ledger.blocks.get('b1').rawRef = 'block.custom.raw.jsonl';
+    const unfold = registered.find((d) => d.name === 'wj_unfold');
+    await unfold.handler({ blockId: 'b1' });
+    // 回灌应命中 custom raw（若读默认文件会 RAW_MISSING → content 缺失）
+    assert.equal(wj.ledger.messages.get('u1').ev.content, 'c1', '从 custom rawRef 回灌 content');
+    assert.equal(wj.ledger.messages.get('u2').ev.content, 'c2', '同上（第二条）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

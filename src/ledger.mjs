@@ -67,7 +67,7 @@ export class Ledger {
         atRange: ev.atRange || prev?.atRange || null,   // 时间锚
         ids: ev.ids || prev?.ids || null,               // M3：显式 id 集合（UUID 主机的 id 字典序≠时间序）
         stubs: Array.isArray(ev.stubs) ? ev.stubs : (prev?.stubs ?? null), // v0.9.0-m5.8（根修⑥）：消息快照随块透传（引用复用事件数组——只读约定勿原地变异，防写穿 _compactionEvents 序列化副本，复审 F7）
-        children: undefined, promotedInto: undefined,
+        children: prev?.children, promotedInto: prev?.promotedInto, // R13-P3-3：混合态旧卷 fold 重放不抹 promote 层级（字段级合并补全两轴）
       };
       this.blocks.set(ev.block, block);
       if (Array.isArray(ev.ids)) {

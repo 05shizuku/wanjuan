@@ -57,7 +57,7 @@ export class Diagnoser {
   constructor({ dir, readOnly = false }) {
     this.dir = dir;
     this.readOnly = readOnly; // v0.8.0 根锁
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    if (!this.readOnly && !existsSync(dir)) mkdirSync(dir, { recursive: true }); // R13-P3-2：只读实例不建目录（C-P0-1 构造期副作用契约补全）
     this.path = join(dir, 'requests.jsonl');
   }
 

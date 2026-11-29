@@ -127,6 +127,13 @@ export class Estimator {
       this._calibLastSave = Date.now();
       try {
         const obj = { version: 1, records: {} }; // v0.9.0-m5.11（B-P1-1）：wrapped 格式落盘（version 为迁移入口）
+        // R13-P3-6：跨会话并发落盘合并——先并入盘上他会话的新样本（本会话内存不含的键），
+        // 再以本会话内存覆盖同键（内存更新鲜），消除「最后写者视图」丢样本
+        try {
+          const disk = JSON.parse(readFileSync(this.calibFile, 'utf8'));
+          const src = (disk && typeof disk === 'object' && disk.records && typeof disk.records === 'object') ? disk.records : disk;
+          if (src) for (const [k, v] of Object.entries(src)) obj.records[k] = v;
+        } catch {}
         for (const [k, v] of this.calib) obj.records[k] = v;
         const tpath = this.calibFile + '.tmp';
         writeFileSync(tpath, JSON.stringify(obj), 'utf8');

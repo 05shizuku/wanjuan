@@ -1,7 +1,7 @@
 // test/diagnose.failure.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Diagnoser } from '../src/diagnose.mjs';
@@ -45,4 +45,15 @@ test('失败不传染：一次坏 usage 后下一次正常记录', () => {
     d.record({ n: 2, provider: 'p', model: 'm', usage: { input_tokens: 100, cached: 80 } });
     assert.equal(d.readAll().length, 2);
   } finally { cleanup(); }
+});
+
+test('只读 Diagnoser 不建目录（R13-P3-2：C-P0-1 构造期副作用契约补全）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-diag-ro-'));
+  const sub = join(dir, 'sub');
+  try {
+    const d = new Diagnoser({ dir: sub, readOnly: true });
+    assert.equal(existsSync(sub), false, '只读实例不 mkdir');
+    assert.deepEqual(d.readAll(), [], '缺失目录 readAll 返回空');
+    assert.equal(d.record({ provider: 'p', usage: { input_tokens: 10, cached: 0 } }), null, '只读不写');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
