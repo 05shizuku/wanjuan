@@ -1,0 +1,67 @@
+# Changelog
+
+> 完整提交级历史见 `git log`；本文件按里程碑归纳用户可感知的变化。
+> 版本号规则：v0.x.y——x=里程碑族，y=批号；m5.N = M5 收尾的第 N 刀。
+
+## v0.9.0-m5.13（2026-11-29）
+
+- **全量终审 + 收尾修复**：两子智能体并行终审（源码接缝 fresh-eyes / 测试-文档-真机一致性），1 P1 + 2 P2 + 8 P3 全部修复
+- 关键修复：wj_unfold 工具层 `this.pushLog` TypeError（R12 own-bug 镜像）；foldSeq 变量遮蔽（autoReconcile 抢跑架空 R9-P3-1）；wj_unfold 回灌尊重账本 rawRef；月报根锁行读数据根（多会话假阴性）；Diagnoser 构造期 mkdir readOnly 守卫；fold 合并补 children/promotedInto 两轴；calib 落盘合并读盘（跨会话丢样本封口）；daily-snapshot calib wrapped 格式兼容
+- 真机归因验证：1266 条带 boot 戳遥测，六类新归因全部命中（restart 21 / abort 15 / ttl-suspect 11 / switch-model 4）
+
+## v0.9.0-m5.9 → m5.12（2026-11-28/29，第 8-12 轮）
+
+- **wj_report 实例状态段**（readOnly/根锁/原因——静默只读瘫痪一个 report 可诊）
+- **切窗主动预警**（host→host 来源守卫 + 基线生命周期：fallback 不洗基线）
+- **分批折叠**（单批 ≤100K srcTok / ≤5000 条，批间串行桥接 + 竞态修复）
+- **fold 快照**（stub 三有：tok/at/seq）+ **content 轴回灌**（F1）+ 部分回灌披露
+- **readRaw 容错裁决**（tolerant 双模式，B-P2-9 关闭）
+- **calib 版本化**（wrapped {version, records}）+ **fork-kill 真实崩溃注入**（B-P2-3 关闭）
+- **数字防漂移卫生测试**（README 三处声明与实际用例数自动比对）
+- 红队累计：2 P2（基线生命周期/守卫无钉）+ 17 P3 全清，抓出 3 个 own-bug（恒真断言、旧签名调用点、readRaw 双读）
+
+## v0.9.0-m5.1 → m5.5（第 1-7 轮复审闭环，2026-11-28）
+
+- **七轮「子智能体复审→修复」闭环**：222 → 261 测试；P0×3（根锁目录时序只读瘫痪 / 测试可删生产数据 / full-audit 重写被审账本）+ P1×8 + P2×25+ 全清
+- **M5 归因分类九类交付**（restart/switch-model/rewrite/compress-repay/ttl-suspect/abort + 形态归因，月报环境桶）
+- **设计/文档一致性**：DESIGN 实现状态横幅、README 偏差 13 组回写、exports 修正、数字口径统一
+- 红队验证：0 引入回归，抓出 2 个 own-bug + 1 个真 bug（fold 覆盖丢快照）
+
+## v0.9.0-m5.1 → m5.2（M5 开工）
+
+- 折叠流去元数据化：ids 物化消息 stub，恢复重放有界（10 万消息重放 529ms → 24ms）
+- 验收 7 风暴预算：Math.min(...spread) 栈溢出全清、单趟扫描建索引
+
+## v0.9.0-m5.3 → m5.5
+
+- Gate 拆分接线（classifyWaterMark 阈值单点化）；Observer/Fingerprinter 终局删除（内联超越）
+- Config schema 声明（schemastery，设置页地基）；周度哨兵接入验收 16/15
+
+## v0.8.x（自愈与存储加固）
+
+- v0.8.0 根锁 LockManager（第二实例只读降级，双写撕裂入口根绝）
+- v0.8.2-5：故障注入验收首批（writeBlock 原子化 / search 显式排除撕裂块 / 锚点重解析 / 撞锁路由 / 动态超时 / 孤儿档案回收）
+- 架构批评处置：ADR-25 三公理 + decompress 档案免责声明 + 手动折叠自述脚注
+
+## v0.7.x（模型自适应）
+
+- baseline 附加量模型（结构性开销改加法，k̂ 回归纯估算误差）
+- M5.1 指纹精确驱逐（覆盖最老收缩与中部空洞，零误驱逐）
+- 启动回溯入账（挂载时从宿主表面反向重建历史）
+- 四层源码审查修复批（B/C/D/E 层，197 → 227 测试）
+
+## v0.6.x（真实接管与自愈）
+
+- M3 水位自动折叠 + M3.5 宿主 compaction 桥接 + 动态窗口感知（自学习落盘）
+- M4 自愈全家桶：恢复 / mut 突变吸收 / 摊销对数压缩 / 突变嗅探 / 锁自愈 / signal 中止
+- 补桥对账 + 自动补桥限流 + failed 冷却 + 双 end 三重防护
+- 多会话隔离（每会话独立账本目录 + 收编归属持久化 + 目录碰撞防护）
+- wj_unfold / wj_reconcile 工具加入；k̂ 冷启动保护；水位止血（观测 > 预测）
+
+## v0.3.x → v0.5.x（M1-M2 宿主对齐）
+
+- DSH apply(ctx) 方言适配、session/event 真挂点、raw fsync、影子模式、块时间锚、折叠渲染三段
+
+## v0.1 → v0.2（M1-M2 内核）
+
+- 事件溯源账本、手动折叠与恢复、锚点吸收、责任隔离、断电保护（106 → 126 用例）

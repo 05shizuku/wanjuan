@@ -2,7 +2,7 @@
 // v0.9.0-m5.8（根修⑥）fold 快照回归：stub 获得 tok/at/seq、旧格式兼容、保险丝、token 守恒
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
@@ -245,6 +245,35 @@ test('readRaw tolerant：坏行跳过计数不中断，strict 默认保持 loud�
     // RAW_MISSING 与 tolerant 无关（R12-P3-4：existsSync 先于容错逻辑）
     assert.throws(() => blocks.readRaw('bX', undefined, { tolerant: true }), /原文缺失/, 'RAW_MISSING 先于 tolerant');
   } finally { cleanup(); }
+});
+
+// ===== v0.9.0-m5.14（R13-P3-8 收口）：raw 尺寸上限 =====
+
+test('writeRaw：超 rawMaxBytes 写前拒绝（tmp 都不建），compress 清理链完整（R13-P3-8）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-snap-'));
+  const store = new Store({ dir });
+  const ledger = new Ledger({ store });
+  const blocks = new BlocksManager({ store, rawMaxBytes: 600 }); // 注入小上限
+  const compressor = new Compressor({ ledger, blocks });
+  try {
+    ledger.recordMsg({ id: 'u1', tok: 10, at: 1, seq: 1, content: 'x'.repeat(300) });
+    ledger.recordMsg({ id: 'u2', tok: 10, at: 2, seq: 2, content: 'y'.repeat(300) });
+    ledger.recordMsg({ id: 'u3', tok: 10, at: 3, seq: 3, content: 'z'.repeat(300) });
+    assert.throws(
+      () => compressor.compress({ ids: ['u1', 'u2', 'u3'], summary: 's' }),
+      (e) => e.code === 'RAW_TOO_LARGE' && /分批/.test(e.message),
+      '超限 loud 拒绝并指引分批'
+    );
+    // 压缩失败清理链：raw/tmp/meta 均无残留，账本无 fold 事件
+    assert.equal(existsSync(join(dir, 'block.b1.raw.jsonl')), false, 'raw 未落盘');
+    assert.equal(existsSync(join(dir, 'block.b1.json')), false, 'meta 未落盘');
+    assert.equal(existsSync(join(dir, 'block.b1.raw.jsonl.tmp')), false, '无 tmp 残留');
+    assert.equal(ledger.blocks.size, 0, '账本无块');
+    assert.equal(ledger.getActiveMessages().length, 3, '消息保持活跃（可分批重试）');
+    // 小批量正常路径不受影响（b1 已被失败尝试消费——id 跳号可接受，撞号不可）
+    const b2 = compressor.compress({ ids: ['u1'], summary: 'small-ok' });
+    assert.equal(b2, 'b2', '小批量正常折叠');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('fold 快照：fold 事件 stubs 不携带 content（设计红线：content 只进 raw，复审 R6-P3-③）', () => {

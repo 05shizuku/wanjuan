@@ -13,9 +13,13 @@ export class BlockError extends Error {
 }
 
 export class BlocksManager {
-  constructor({ store }) {
+  constructor({ store, rawMaxBytes = 16 * 1024 * 1024 } = {}) {
     this.store = store;
     this.dir = store.dir;
+    // v0.9.0-m5.14（R13-P3-8 收口）：raw 尺寸上限——meta 有 4MiB 断言而 raw 此前无上限，
+    // 手动 wj_compress 理论上可折出巨型 raw（readRaw 全量读内存尖峰）。写前检查，
+    // 超限 loud 拒绝并指引分批（消息不可拆，块可拆）。
+    this.rawMaxBytes = rawMaxBytes;
   }
 
   _rawPath(blockId) { return join(this.dir, `block.${blockId}.raw.jsonl`); }
@@ -25,6 +29,11 @@ export class BlocksManager {
     const path = this._rawPath(blockId);
     const tmp = path + '.tmp';
     const lines = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
+    const bytes = Buffer.byteLength(lines);
+    if (bytes > this.rawMaxBytes) {
+      // v0.9.0-m5.14（R13-P3-8）：写前检查（tmp 都不建）——指引模型分批
+      throw new BlockError('RAW_TOO_LARGE', `块 ${blockId} 的原文 ${bytes} 字节超过上限 ${this.rawMaxBytes}——请分批折叠（先折最老的一部分）`);
+    }
 
     const fd = openSync(tmp, 'w');
     try {
