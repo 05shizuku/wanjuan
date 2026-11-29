@@ -585,18 +585,19 @@ function buildTools(plugin) {
           if (m.status === 'folded' && m.blockId === args.blockId) count += 1;
         }
         if (count === 0) return `块 ${args.blockId} 当前没有折叠中的消息（可能已恢复过或不存在）`;
+        const blockRec = wj.ledger.getBlock(args.blockId); // R13-P2-2：unfold 删除块记录前取 rawRef（与 decompress 双入口对称）
         wj.ledger.recordUnfold({ block: args.blockId, why: 'repair' });
         // v0.9.0-m5.9（F1 伴随）：修复路径同样回灌 content 轴（读本块 raw 填内存 ev，不落盘）——
         // 否则「unfold(repair) → 再折叠」同样丢 content 轴（decompress 路径的残余面）
         let disc = '';
         try {
-          const rawMsgs = wj.blocks.readRaw(args.blockId, undefined, { tolerant: true }); // B-P2-9 裁决：回灌 best-effort 容错
+          const rawMsgs = wj.blocks.readRaw(args.blockId, blockRec?.rawRef || undefined, { tolerant: true }); // B-P2-9 裁决 + R13-P2-2 rawRef 对称
           const { needed, filled } = wj.restorer.enrichFromRaw(rawMsgs);
           const badLines = wj.blocks.lastReadBadLines ?? 0;
           if (needed > filled) disc = `；content 回灌 ${filled}/${needed}${badLines > 0 ? `（raw 有 ${badLines} 行损坏）` : ''}`; // R12-P3-2：部分成功披露
-          if (badLines > 0) this.pushLog('warn', `[unfold] 块 ${args.blockId} 的 raw 有 ${badLines} 行损坏（tolerant 跳过）——content 轴部分回灌`); // R12-P3-1：坏行信号进日志环
+          if (badLines > 0) plugin.pushLog('warn', `[unfold] 块 ${args.blockId} 的 raw 有 ${badLines} 行损坏（tolerant 跳过）——content 轴部分回灌`); // R13-P1-1：类外箭头无 this，必须用 plugin（原 this.pushLog 触发即 TypeError）
         } catch (e) {
-          this.pushLog('log', `[unfold] content 回灌跳过（raw 不可读：${e.message}）——原文可达由 raw 归档兜底`); // 复审 R6-P3-④：不再静默吞错
+          plugin.pushLog('log', `[unfold] content 回灌跳过（raw 不可读：${e.message}）——原文可达由 raw 归档兜底`); // R13-P1-1：同上
         }
         return `✅ 已恢复 ${count} 条消息为活跃（纯账本记账：原文未投递上下文；水位判定走真实 input，不会因此误折叠）${disc}`;
       }
