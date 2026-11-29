@@ -31,6 +31,47 @@ test('compress：区间越界报错', () => {
   } finally { cleanup(); }
 });
 
+// ===== v0.9.0-m5.15（真机 nudge 边界）：非活跃端点的可行动提示 =====
+
+test('compress：已折叠候选 → 可行动提示带块号（R14 nudge 过期候选边界）', () => {
+  const { ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'u1', tok: 10, at: 1, content: 'a' });
+    ledger.recordMsg({ id: 'u2', tok: 10, at: 2, content: 'b' });
+    compressor.compress({ ids: ['u1', 'u2'], summary: 's' });
+    assert.throws(
+      () => compressor.compress({ range: ['u1', 'u2'], summary: 'again' }),
+      (e) => /已被折叠/.test(e.message) && /b1/.test(e.message),
+      '已折叠候选指明块号（无需重复折叠）'
+    );
+  } finally { cleanup(); }
+});
+
+test('compress：已驱逐候选 → 无需操作提示', () => {
+  const { ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'u1', tok: 10, at: 1, content: 'a' });
+    ledger.recordMsg({ id: 'u2', tok: 10, at: 2, content: 'b' });
+    ledger.recordEvict({ ids: ['u1', 'u2'], why: 'reconcile' });
+    assert.throws(
+      () => compressor.compress({ range: ['u1', 'u2'], summary: 'x' }),
+      (e) => /已被驱逐/.test(e.message),
+      '已驱逐候选提示无需操作'
+    );
+  } finally { cleanup(); }
+});
+
+test('compress：完全未知的候选 → 跨会话/过期提示（R14）', () => {
+  const { compressor, cleanup } = fresh();
+  try {
+    assert.throws(
+      () => compressor.compress({ range: ['ghost1', 'ghost2'], summary: 'x' }),
+      (e) => /其他会话|已过期/.test(e.message),
+      '未知来源给可行动指引'
+    );
+  } finally { cleanup(); }
+});
+
 test('compress：跨越已折叠消息报错', () => {
   const { ledger, compressor, cleanup } = fresh();
   try {
@@ -40,7 +81,7 @@ test('compress：跨越已折叠消息报错', () => {
     compressor.compress({ range: ['m1', 'm1'], summary: 's1' });
     assert.throws(
       () => compressor.compress({ range: ['m1', 'm3'], summary: 's2' }),
-      (e) => e.invariant === '归属唯一'
+      (e) => e.invariant === '参数完备' && /已被折叠（块 b1）/.test(e.message) // v0.9.0-m5.15：可行动提示指明块号（原裸「归属唯一」）
     );
   } finally { cleanup(); }
 });

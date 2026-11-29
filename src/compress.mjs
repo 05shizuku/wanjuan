@@ -43,7 +43,18 @@ export class Compressor {
       const endIndex = activeMsgs.findIndex((m) => m.id === endId);
 
       if (startIndex === -1 || endIndex === -1 || startIndex > endIndex) {
-        throw new InvariantError('归属唯一', `区间 ${range} 无效或不存在于活跃消息中`);
+        // v0.9.0-m5.15（真机 nudge 边界，2026-11-29 实测）：端点非活跃时给可行动提示——
+        // 已折叠（指块号）/已驱逐（无需操作）/来源不明（可能跨会话或已过期）
+        const st = (id) => this.ledger.messages.get(id)?.status;
+        const s0 = st(startId), e0 = st(endId);
+        if (s0 === 'folded' || e0 === 'folded') {
+          const foldedMsg = [...this.ledger.messages.values()].find((m) => m.status === 'folded' && (m.ev.id === startId || m.ev.id === endId));
+          throw new InvariantError('参数完备', `候选已被折叠（块 ${foldedMsg?.blockId ?? '?'}）——无需重复折叠；原文可用 wj_decompress 查看`);
+        }
+        if (s0 === 'evicted' || e0 === 'evicted') {
+          throw new InvariantError('参数完备', '候选已被驱逐对齐（宿主已压缩该段）——无需操作');
+        }
+        throw new InvariantError('归属唯一', `区间 ${range} 无效或不存在于活跃消息中（若来自 nudge 建议：候选可能属于其他会话或已过期——请忽略该建议）`);
       }
 
       toFold = activeMsgs.slice(startIndex, endIndex + 1);
