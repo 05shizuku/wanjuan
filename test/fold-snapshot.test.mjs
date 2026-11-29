@@ -231,11 +231,19 @@ test('readRaw tolerant：坏行跳过计数不中断，strict 默认保持 loud�
     writeFileSync(rawPath, lines.join('\n'), 'utf8');
     // strict（默认）：loud 抛错
     assert.throws(() => blocks.readRaw('b1'), /第 2 行不可解析/, 'strict 默认 loud');
-    // tolerant：跳过坏行返回好行
-    const out = blocks.readRaw('b1', undefined, { tolerant: true });
+    // tolerant：跳过坏行返回好行 + 计数/warn 可观测（R12-P3-1/4）
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (m) => warns.push(String(m));
+    let out;
+    try { out = blocks.readRaw('b1', undefined, { tolerant: true }); } finally { console.warn = origWarn; }
     assert.equal(out.length, 2, '好行全部返回');
     assert.equal(out[0].content, 'good-1');
     assert.equal(out[1].content, 'good-2');
+    assert.equal(blocks.lastReadBadLines, 1, '坏行计数暴露给调用方（R12-P3-4）');
+    assert.equal(warns.filter((w) => w.includes('1 行损坏')).length, 1, 'warn 汇总一次（R12-P3-4）');
+    // RAW_MISSING 与 tolerant 无关（R12-P3-4：existsSync 先于容错逻辑）
+    assert.throws(() => blocks.readRaw('bX', undefined, { tolerant: true }), /原文缺失/, 'RAW_MISSING 先于 tolerant');
   } finally { cleanup(); }
 });
 

@@ -69,17 +69,24 @@ export class Restorer {
   // 收益：unfold→再折叠的新块 raw 恢复完整原文行；mut 比较/估算拿到真实 content。
   // 只补缺失字段（不覆盖真实值，幂等）；raw 未删，原文可达不变式不受影响。
   // 性能注记（复审 R6-P3-②）：全表扫描 O(全部消息)，unfold 低频路径可接受；父块递归为 O(子块数×全量)。
+  // 返回 { needed, filled }（R12-P3-2）：needed=缺 content 的活跃消息数，filled=成功回灌数——
+  // 部分成功（raw 坏行/缺行）由调用方披露给模型/操作者。
   enrichFromRaw(rawMsgs) {
     const rawById = new Map((rawMsgs ?? []).filter((r) => r && typeof r === 'object').map((r) => [r.id, r]));
+    let needed = 0, filled = 0;
     for (const [id, m] of this.ledger.messages) {
       if (m.status !== 'active') continue;
       const r = rawById.get(id);
       if (!r) continue;
-      if (m.ev.content === undefined && r.content !== undefined) m.ev.content = r.content;
+      if (m.ev.content === undefined) {
+        needed += 1;
+        if (r.content !== undefined) { m.ev.content = r.content; filled += 1; }
+      }
       if (m.ev.cls === undefined && typeof r.cls === 'string') m.ev.cls = r.cls;
       if (m.ev.gen === undefined && Number.isFinite(r.gen)) m.ev.gen = r.gen;
       if (m.ev.bytes === undefined && Number.isFinite(r.bytes)) m.ev.bytes = r.bytes;
     }
+    return { needed, filled };
   }
 
   search(query) {

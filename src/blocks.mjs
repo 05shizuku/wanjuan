@@ -42,6 +42,7 @@ export class BlocksManager {
   // 供 wj_unfold 回灌等 best-effort 场景；wj_decompress 保持 loud 默认（交付给模型的内容
   // 必须完整，部分交付宁可失败——设计裁决：loud 是有意行为）。
   readRaw(blockId, rawRef, { tolerant = false } = {}) {
+    this.lastReadBadLines = 0; // R12-P3-1/4：坏行计数暴露给调用方（pushLog/披露用）
     const path = rawRef ? join(this.dir, rawRef) : this._rawPath(blockId);
     if (!existsSync(path)) {
       throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${path}），请运行 reconcile`);
@@ -60,6 +61,7 @@ export class BlocksManager {
         bad += 1;
       }
     }
+    this.lastReadBadLines = bad;
     if (bad > 0) console.warn(`[wanjuan/blocks] 块 ${blockId} 的原文有 ${bad} 行损坏（tolerant 读取，已跳过）`);
     return out;
   }

@@ -26,12 +26,12 @@
 | §4 分层架构 | ✅ | 模块边界与依赖方向与实现一致 |
 | §5 数据结构 | ✅（有扩展） | 事件族 + m5.8 fold 快照（stubs 三轴）；promote API 就绪、生产未接线 |
 | §6 压缩管线 | ✅（有演进） | 自动折叠✓ 分批 ≤100K（m5.10）✓ nudge 生命周期✓；tier 晋升未接线；decline_compress 被 M5.2 reject 降频取代 |
-| §7 DSH 集成 | ✅（有反转） | 工具面 6 个 wj_*；compaction-basic 启用（§10 语义反转，见横幅①）；retryPolicy 按 provider（m5.11 外部配置） |
+| §7 DSH 集成 | ✅（有反转） | 工具面 6 个 wj_*；compaction-basic 启用（§10 语义反转，见横幅①）；retryPolicy 按 provider（第 10 轮补充：profile 层外部配置，非仓库代码） |
 | §8 验收 | 进行中 | 1/2/3/5/7/10 达标或有测试钉；4/6/8/9 未验收；13-16 部分有代理指标 |
 | §9 里程碑 | ✅ M5 主体 | M1-M4.4 + M5 归因/提醒/自适应待办全交付（真机验证） |
 | §11 ADR | 状态见横幅 | ADR-9/13/21/22/24 修正或取代；ADR-25 ✅ |
 | §12 不修清单 | ✅ | 按声明执行（冷启动/指纹假阴性/多实例等） |
-| §13 原则与度量 | ✅ | 失败 loud+isolated 全库贯彻（*.failure.test.mjs 家族 15 文件） |
+| §13 原则与度量 | ✅ | 失败 loud+isolated 全库贯彻（*.failure.test.mjs 家族 8 文件，全测试 24 个） |
 | §14/14bis | 大多未实现 | schema.json/locale/purge/session-config 未做；lockfile 协议被 v0.8.0 根锁取代（横幅②） |
 | 附A ADR-25 | ✅ | 记录权威三公理入档 |
 
