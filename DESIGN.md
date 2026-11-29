@@ -8,9 +8,32 @@
 > ④ §3.1 snapshot.json/canonical（v0.8.5 显式删除）、§3.3 side-lane、§3.5 session-config 双入口、§14bis 安装流程（schema.json/cfg 事件/locale/purge）均未实现；
 > ⑤ M4「分层晋升」账本 API 就绪（recordPromote）但生产未接线；ADR-13 nudgeReserve/fits 未进生产水位路径；
 > ⑥ ADR-4 隐式拒绝（忙碌排除/0.5 权）被 M5.2 的「未消费即 reject 降频」生命周期取代。
-> 各 ADR 的现行状态以实现为准。
+> 各 ADR 的现行状态以实现为准。（逐节状态表见下方「逐节实现状态表」。）
 
-> **状态注记（2026-11-15，v0.6.15）**：本文是设计意图稿，实现覆盖约六成——事件溯源账本、折叠/恢复、估算、M3.5 宿主接管与 M4 自愈已落地并有测试；L2 决策层（gate/nudge）、L0 遥测（Observer/fingerprint）、月报（buildReport）为预留未接线模块，详见 README「已知未接线」。（2026-11-28 加注：此注记本身已过时——gate/nudge/report 已接线，Observer/fingerprint 已删除，见上方横幅。）
+### 逐节实现状态表（2026-11-29，v0.9.0-m5.12 全量复审后定稿）
+
+| DESIGN 节 | 状态 | 落点 / 备注 |
+|---|---|---|
+| §0-2 目标与继承 | ✅ 语义层 | 有界上下文/模型驱动/可恢复/缓存友好全部成立 |
+| §3.1 存储 | ✅（有偏差） | 分卷✓ 块分片✓ raw✓ tmp+fsync+rename✓；snapshot/canonical 随 v0.8.5 显式删除；分卷阈值 100MB |
+| §3.2 估算器 | ✅（有偏差） | 三段管线/k̂ 按模型分域/先验 m=5✓；baseline 附加量 v0.7 交付；nudgeReserve 未进生产水位（ADR-13 备注）；calib v0.9.0-m5.11 版本化 |
+| §3.3 side-lane | ✗ 未实现 | 宿主侧 title-gen 不经万卷，无注入面 |
+| §3.4 外部变更对账 | 部分 | M5.1 指纹精确驱逐✓（判据升级超越采样对账设计）；采样/周全量未实现（被 M5.1 覆盖） |
+| §3.5 会话开关 | ✗ 未实现 | 单入口 wanjuan/dsh；session-config 三层配置未做 |
+| §3.6 诊断 | ✅ | 九类归因（v0.9.0-m5.7/5.10，真机六类命中）；seam 挂宿主协同；requests.jsonl✓ 月报✓ |
+| §3.7 小内核 | ✅ | src ≈3300 行 ≤5000 预算（bundle 卫生测试钉） |
+| §3.8 归宿表 | 大部分 | 结构消除类基本落地；side-lane/图像类属宿主管 |
+| §4 分层架构 | ✅ | 模块边界与依赖方向与实现一致 |
+| §5 数据结构 | ✅（有扩展） | 事件族 + m5.8 fold 快照（stubs 三轴）；promote API 就绪、生产未接线 |
+| §6 压缩管线 | ✅（有演进） | 自动折叠✓ 分批 ≤100K（m5.10）✓ nudge 生命周期✓；tier 晋升未接线；decline_compress 被 M5.2 reject 降频取代 |
+| §7 DSH 集成 | ✅（有反转） | 工具面 6 个 wj_*；compaction-basic 启用（§10 语义反转，见横幅①）；retryPolicy 按 provider（m5.11 外部配置） |
+| §8 验收 | 进行中 | 1/2/3/5/7/10 达标或有测试钉；4/6/8/9 未验收；13-16 部分有代理指标 |
+| §9 里程碑 | ✅ M5 主体 | M1-M4.4 + M5 归因/提醒/自适应待办全交付（真机验证） |
+| §11 ADR | 状态见横幅 | ADR-9/13/21/22/24 修正或取代；ADR-25 ✅ |
+| §12 不修清单 | ✅ | 按声明执行（冷启动/指纹假阴性/多实例等） |
+| §13 原则与度量 | ✅ | 失败 loud+isolated 全库贯彻（*.failure.test.mjs 家族 15 文件） |
+| §14/14bis | 大多未实现 | schema.json/locale/purge/session-config 未做；lockfile 协议被 v0.8.0 根锁取代（横幅②） |
+| 附A ADR-25 | ✅ | 记录权威三公理入档 |
 
 **Amikar设计的一个上下文压缩管理器。**
 日期：2026-11-13 · 状态：设计稿 v0.2.1 · 目标宿主：DeepSeek Harness（DSH desktop/next）

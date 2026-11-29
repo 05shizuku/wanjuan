@@ -589,7 +589,7 @@ function buildTools(plugin) {
         // v0.9.0-m5.9（F1 伴随）：修复路径同样回灌 content 轴（读本块 raw 填内存 ev，不落盘）——
         // 否则「unfold(repair) → 再折叠」同样丢 content 轴（decompress 路径的残余面）
         try {
-          wj.restorer.enrichFromRaw(wj.blocks.readRaw(args.blockId));
+          wj.restorer.enrichFromRaw(wj.blocks.readRaw(args.blockId, undefined, { tolerant: true })); // B-P2-9 裁决：回灌 best-effort 容错
         } catch (e) {
           this.pushLog('log', `[unfold] content 回灌跳过（raw 不可读：${e.message}）——原文可达由 raw 归档兜底`); // 复审 R6-P3-④：不再静默吞错
         }

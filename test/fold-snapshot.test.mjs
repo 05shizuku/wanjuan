@@ -2,7 +2,7 @@
 // v0.9.0-m5.8（根修⑥）fold 快照回归：stub 获得 tok/at/seq、旧格式兼容、保险丝、token 守恒
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
@@ -213,6 +213,29 @@ test('F1：物化 stub unfold 后 content 回灌，再折叠 raw 恢复完整原
     m.ev.content = '已有值';
     restorer.enrichFromRaw(msgs); // msgs 即本块 rawMsgs（排序后同对象集）
     assert.equal(m.ev.content, '已有值', '回灌只补缺失，不覆盖');
+  } finally { cleanup(); }
+});
+
+// ===== v0.9.0-m5.12（B-P2-9 裁决落地）：readRaw tolerant 模式 =====
+
+test('readRaw tolerant：坏行跳过计数不中断，strict 默认保持 loud（B-P2-9）', () => {
+  const { store, ledger, blocks, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'u1', tok: 10, at: 1, seq: 1, content: 'good-1' });
+    ledger.recordMsg({ id: 'u2', tok: 20, at: 2, seq: 2, content: 'good-2' });
+    compressor.compress({ ids: ['u1', 'u2'], summary: 's' });
+    // 人工污染：往 raw 中间插一行坏行
+    const rawPath = join(store.dir, 'block.b1.raw.jsonl');
+    const lines = readFileSync(rawPath, 'utf8').split('\n');
+    lines.splice(1, 0, '{这行是坏的');
+    writeFileSync(rawPath, lines.join('\n'), 'utf8');
+    // strict（默认）：loud 抛错
+    assert.throws(() => blocks.readRaw('b1'), /第 2 行不可解析/, 'strict 默认 loud');
+    // tolerant：跳过坏行返回好行
+    const out = blocks.readRaw('b1', undefined, { tolerant: true });
+    assert.equal(out.length, 2, '好行全部返回');
+    assert.equal(out[0].content, 'good-1');
+    assert.equal(out[1].content, 'good-2');
   } finally { cleanup(); }
 });
 
