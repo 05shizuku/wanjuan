@@ -27,7 +27,6 @@ console.log(`== 万卷周度哨兵（Day ${day}）==  数据目录: ${dir}`);
 const logPath = join(dir, 'wanjuan.log.jsonl');
 const mkCounts = () => ({ 产出: 0, 已注入: 0, 接受: 0, reject: 0, 注入失败: 0, 构建: 0, 陈旧: 0 });
 const counts = mkCounts();
-const countsPrev = mkCounts();
 let logLines = 0;
 const scanLine = (line, bucket) => {
   bucket.产出 += line.includes('nudge 已产出') ? 1 : 0;
@@ -49,10 +48,9 @@ if (existsSync(logPath)) {
     scanLine(line, counts);
     if (t > now - WEEK_MS) {
       recentLines.push(line);
-      scanLine(line, countsPrev); // 近 7 天（趋势的「当前」侧）
-    } else if (t > now - 2 * WEEK_MS) {
-      scanLine(line, countsPrev); // 前 7 天（趋势的「上一」侧）——下方单独统计
     }
+    // v0.9.0-m5.6（复审 C-P3-14）：删除死桶 countsPrev 的扫描——趋势由 1b 的
+    // recent7Counts/prev7Counts 正确统计，此桶从未被打印且把「近 7 天」行重复计入。
   }
 } else {
   console.log('（未找到 wanjuan.log.jsonl）');
@@ -64,7 +62,7 @@ console.log(`[指标] 主动压缩率（接受/已注入）= ${rate(counts)}`);
 // ---- 1b. 近 7 天窗口趋势（周度哨兵专用：当前 7 天窗 vs 上一 7 天窗，全部来自 log 时间戳） ----
 const recent7Counts = mkCounts();
 const prev7Counts = mkCounts();
-{
+if (existsSync(logPath)) { // v0.9.0-m5.6（复审 C-P1-1）：日志缺失跳过 1b——原先裸 readFileSync ENOENT 崩掉整个脚本（2-5 节全部不执行）
   const now = Date.now();
   for (const line of readFileSync(logPath, 'utf8').split('\n')) {
     if (!line.trim()) continue;
@@ -91,7 +89,7 @@ let recentDeg = 0, recentRec = 0, prevDeg = 0, prevRec = 0;
   const cut = now - WEEK_MS, cut2 = now - 2 * WEEK_MS;
   for (const f of reqFilesAll) {
     let rows = [];
-    try { rows = readFileSync(f, 'utf8').split('\n').filter((x) => x.trim()).map((x) => JSON.parse(x)); } catch { continue; }
+    try { rows = readFileSync(f, 'utf8').split('\n').filter((x) => x.trim()).map((x) => { try { return JSON.parse(x); } catch { return null; } }).filter(Boolean); } catch { continue; } // v0.9.0-m5.6（复审 C-P2-5）：逐行跳坏行，不再一条坏行丢弃整文件统计
     for (const rec of rows) {
       const t = rec.t ?? 0;
       const hasDeg = Array.isArray(rec.degraded) && rec.degraded.length > 0;
@@ -129,7 +127,7 @@ const perSession = [];
 for (const f of reqFiles) {
   let records = [];
   try {
-    records = readFileSync(f, 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    records = readFileSync(f, 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); // v0.9.0-m5.6（复审 C-P2-5）：逐行跳坏行
   } catch { continue; }
   recTotal += records.length;
   for (const r of records) {
@@ -148,7 +146,10 @@ const top3 = perSession.sort((a, b) => b.n - a.n).slice(0, 3);
 console.log('[极端会话 k̂ 尾部（按记录数前 3）]');
 for (const s of top3) {
   const l = s.last;
-  console.log(`  ${s.f.replace(dir + '/', '').replace(dir, '.')} 共${s.n}条 | 最新: ${new Date(l.t).toISOString().slice(5, 16)} input=${l.input} khat=${Number(l.khat).toFixed(3)}`);
+  // v0.9.0-m5.6（复审 C-P3-15）：t 缺失不再 RangeError 崩哨兵；khat 缺失显示 ? 而非 NaN
+  const tStr = Number.isFinite(l.t) ? new Date(l.t).toISOString().slice(5, 16) : '时间未知';
+  const kStr = Number.isFinite(Number(l.khat)) ? Number(l.khat).toFixed(3) : '?';
+  console.log(`  ${s.f.replace(dir + '/', '').replace(dir, '.')} 共${s.n}条 | 最新: ${tStr} input=${Number.isFinite(l.input) ? l.input : '?'} khat=${kStr}`);
 }
 
 // ---- 3. 新机制在岗证据：k̂ calib + 根锁 + 会话 baseline（两种目录形态都扫） ----

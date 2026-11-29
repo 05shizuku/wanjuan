@@ -2,6 +2,9 @@
 // 原则：每个失败 loud + isolated（§13 原则 3）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Estimator } from '../src/estimate.mjs';
 
 const MODELS = {
@@ -123,4 +126,53 @@ test('degraded 可观测且可清空', () => {
   assert.ok(est.getDegraded().length > 0);
   est.clearDegraded();
   assert.equal(est.getDegraded().length, 0);
+});
+
+// ===== v0.9.0-m5.6 第一轮复审修复回归 =====
+
+test('attachCalibFile：坏条目跳过 + degrade，NaN 不再入表传播（B-P1-1）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-est-f-'));
+  try {
+    const calibPath = join(dir, 'models-calib.json');
+    const badKey = JSON.stringify(['deepseek', 'deepseek-chat']);
+    const okKey = JSON.stringify(['ok', 'model']); // calib 的 key 契约：JSON.stringify([provider, model])
+    writeFileSync(calibPath, JSON.stringify({
+      [badKey]: { khatObserved: 'oops', n: 3 },
+      [okKey]: { khatObserved: 1.2, n: 7 },
+    }), 'utf8');
+    const est = new Estimator({ models: MODELS });
+    est.attachCalibFile(calibPath);
+    assert.equal(est.getKhat('ok', 'model'), 1.2, '合法条目正常入表');
+    assert.equal(est.getKhat('deepseek', 'deepseek-chat'), 0.97, '坏条目回先验（不再产出 undefined/NaN）');
+    assert.ok(est.getDegraded().includes('calib-corrupt'), '坏条目记 degraded');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('observeUsage：残差≤0 跳过样本而非记 k̂=0.5（B-P1-3）', () => {
+  const est = new Estimator({ models: MODELS });
+  // input(100) ≤ baseline(500) → 无信息样本，必须拒收
+  assert.equal(est.observeUsage({ provider: 'deepseek', model: 'deepseek-chat', usageInputTokens: 100, estRaw: 50, baseline: 500 }), false);
+  assert.ok(est.getDegraded().includes('nonpositive-residual'));
+  assert.equal(est.getKhat('deepseek', 'deepseek-chat'), 0.97, 'k̂ 不被 0.5 污染（保持先验）');
+});
+
+test('estimate：NaN tok 钳 0 + degrade，estFinal 不再 NaN（B-P2-8）', () => {
+  const est = new Estimator({ models: MODELS });
+  const r = est.estimate({ messages: [{ cls: 'text', tok: NaN }] }, { provider: 'deepseek', model: 'deepseek-chat' });
+  assert.equal(r.estRaw, 0, 'NaN tok 按 0 计');
+  assert.ok(Number.isFinite(r.estFinal), 'estFinal 有限');
+  assert.ok(est.getDegraded().includes('bad-tok'));
+});
+
+test('attachCalibFile：范围外条目（k̂=1e-300）丢弃回先验，杜绝零信号水位（R-P2-1）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-est-f-'));
+  try {
+    const calibPath = join(dir, 'models-calib.json');
+    const key = JSON.stringify(['deepseek', 'deepseek-chat']);
+    writeFileSync(calibPath, JSON.stringify({ [key]: { khatObserved: 1e-300, n: 50 } }), 'utf8');
+    const est = new Estimator({ models: MODELS });
+    est.attachCalibFile(calibPath);
+    assert.equal(est.getKhat('deepseek', 'deepseek-chat'), 0.97, '域外持久化值回先验（不产 estFinal≈0 的零信号水位）');
+    assert.ok(est.getDegraded().includes('calib-corrupt'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

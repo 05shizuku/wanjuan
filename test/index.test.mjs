@@ -14,7 +14,9 @@ test('聚合导出：所有模块的类与函数都在', () => {
   assert.equal(typeof WJ.BlocksManager, 'function');
   assert.equal(typeof WJ.Compressor, 'function');
   assert.equal(typeof WJ.Restorer, 'function');
-  assert.equal(typeof WJ.classifyWaterMark, 'function'); // v0.9.0-m5.3  assert.equal(typeof WJ.NudgeManager, 'function');
+  assert.equal(typeof WJ.classifyWaterMark, 'function');
+  assert.equal(typeof WJ.NudgeManager, 'function'); // v0.9.0-m5.6（复审 C-P2-1）：断言曾被行内注释吞掉，救活
+  assert.equal(typeof WJ.estimateTok, 'function');
   assert.equal(typeof WJ.Philosophy, 'function');
   assert.equal(typeof WJ.InvariantError, 'function');
   // v0.8.5 P2-13：canonical/hashCanonical 断言随死代码删除

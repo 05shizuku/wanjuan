@@ -26,6 +26,18 @@ export class Restorer {
       if (gone.length === block.children.length) {
         return `块 ${blockId} 的子块已全部展开过（无剩余可恢复内容）`;
       }
+      // v0.9.0-m5.6（复审 C-P1-4，P1）：file 模式子块返回的是路径字符串——旧代码
+      // push(...string) 把路径拆成单字符数组（实证 150 个单字符）。file 模式收集路径数组。
+      if (mode === 'file') {
+        const paths = [];
+        for (const childId of block.children) {
+          if (!this.ledger.getBlock(childId)) continue;
+          const r = this.decompress(childId, 'file');
+          if (Array.isArray(r)) paths.push(...r);
+          else if (typeof r === 'string') paths.push(r);
+        }
+        return paths;
+      }
       const allMsgs = [];
       for (const childId of block.children) {
         if (!this.ledger.getBlock(childId)) continue; // 已展开的子块跳过
@@ -35,11 +47,13 @@ export class Restorer {
       return allMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     }
 
-    const rawMsgs = this.blocks.readRaw(blockId);
+    const rawMsgs = this.blocks.readRaw(blockId, block.rawRef || undefined);
 
     if (mode === 'context') {
       // 让账本跟上宿主（尾部追加后这些消息重新 active）
       this.ledger.recordUnfold({ block: blockId, why: 'context' });
+      // v0.9.0-m5.9（复审 F1，P2）：content 轴回灌（公共方法，wj_unfold 修复路径同享）
+      this.enrichFromRaw(rawMsgs);
       // v0.6.25：按 seq 升序返回——readRaw 按写入顺序读出，模型必须看到时间线连贯的历史
       return rawMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     } else if (mode === 'file') {
@@ -50,7 +64,27 @@ export class Restorer {
     }
   }
 
+  // v0.9.0-m5.9（复审 F1，P2）：content 轴回灌——物化 stub 的 ev 缺 content/cls/gen/bytes
+  // （快照只带 tok/at/seq 三轴），从本块 raw（原文第二事实源）回灌内存 ev，不落盘事件。
+  // 收益：unfold→再折叠的新块 raw 恢复完整原文行；mut 比较/估算拿到真实 content。
+  // 只补缺失字段（不覆盖真实值，幂等）；raw 未删，原文可达不变式不受影响。
+  // 性能注记（复审 R6-P3-②）：全表扫描 O(全部消息)，unfold 低频路径可接受；父块递归为 O(子块数×全量)。
+  enrichFromRaw(rawMsgs) {
+    const rawById = new Map((rawMsgs ?? []).filter((r) => r && typeof r === 'object').map((r) => [r.id, r]));
+    for (const [id, m] of this.ledger.messages) {
+      if (m.status !== 'active') continue;
+      const r = rawById.get(id);
+      if (!r) continue;
+      if (m.ev.content === undefined && r.content !== undefined) m.ev.content = r.content;
+      if (m.ev.cls === undefined && typeof r.cls === 'string') m.ev.cls = r.cls;
+      if (m.ev.gen === undefined && Number.isFinite(r.gen)) m.ev.gen = r.gen;
+      if (m.ev.bytes === undefined && Number.isFinite(r.bytes)) m.ev.bytes = r.bytes;
+    }
+  }
+
   search(query) {
+    // v0.9.0-m5.6（复审 C-P2-7）：非字符串 query 抛 BlockError（原 toLowerCase TypeError 无类型信息）
+    if (typeof query !== 'string') throw new BlockError('BAD_QUERY', `query 必须是字符串，收到：${typeof query}`);
     const q = query.toLowerCase();
     const blocks = this.ledger.listBlocks();
     const matches = [];

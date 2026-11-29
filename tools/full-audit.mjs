@@ -11,7 +11,12 @@ import { createWanjuan } from '../src/index.mjs';
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const dir = process.argv[2] ?? 'E:/DSH NEXT/.dsh/profiles/desktop/.wanjuan';
+// v0.9.0-m5.6（复审 C-P3-16）：数据目录必填参数（不再硬编码作者机器路径）
+const dir = process.argv[2];
+if (!dir) {
+  console.error('用法: node tools/full-audit.mjs <wanjuan数据目录>');
+  process.exit(1);
+}
 const issues = [];
 
 function auditSession(sessDir, label) {
@@ -19,7 +24,10 @@ function auditSession(sessDir, label) {
   const infos = []; // 局部：防跨会话累积
   let wj;
   try {
-    wj = createWanjuan({ dir: sessDir });
+    // v0.9.0-m5.6（复审 C-P0-1，P0）：readOnly 必传——否则 Ledger 构造期超阈值自动 compact
+    // 会重写被审账本（实证：5100 事件 fixture 跑完出现 0000 卷 + 旧卷被移入 archive），
+    // 与持锁宿主并发时违反单写者不变式。
+    wj = createWanjuan({ dir: sessDir, readOnly: true });
   } catch (e) {
     return { problems: [`账本创建/重放失败: ${e.message}`], infos: [] };
   }
@@ -61,10 +69,15 @@ function auditSession(sessDir, label) {
 }
 
 // ---- 扫描全部会话 + root ----
-const sessions = readdirSync(join(dir, 'sessions')).map((d) => ({
-  label: d.replace('session-', '').slice(0, 8),
-  path: join(dir, 'sessions', d),
-}));
+// v0.9.0-m5.6（复审 C-P1-2）：sessions/ 缺失 → 空扫描 + 提示，不再无头崩
+const sessionsDirPath = join(dir, 'sessions');
+const sessions = existsSync(sessionsDirPath)
+  ? readdirSync(sessionsDirPath).map((d) => ({
+      label: d.replace('session-', '').slice(0, 8),
+      path: join(sessionsDirPath, d),
+    }))
+  : [];
+if (!existsSync(sessionsDirPath)) console.log('（未找到 sessions/ 目录——只扫根目录收编形态）');
 if (existsSync(join(dir, 'ledger.0001.jsonl')) || existsSync(join(dir, 'ledger.0000.jsonl'))) {
   sessions.push({ label: 'root(收编)', path: dir });
 }
@@ -83,9 +96,11 @@ for (const s of sessions) {
 // ---- 5. 水位精度（最新观测） ----
 console.log('\n== 水位精度（各会话最新观测：estBy+baseline vs input） ==');
 const reqFiles = [];
-for (const d of readdirSync(join(dir, 'sessions'))) {
-  const f = join(dir, 'sessions', d, 'requests.jsonl');
-  if (existsSync(f)) reqFiles.push({ label: d.replace('session-', '').slice(0, 8), f });
+if (existsSync(join(dir, 'sessions'))) { // v0.9.0-m5.6（复审 C-P1-2）：缺失守卫
+  for (const d of readdirSync(join(dir, 'sessions'))) {
+    const f = join(dir, 'sessions', d, 'requests.jsonl');
+    if (existsSync(f)) reqFiles.push({ label: d.replace('session-', '').slice(0, 8), f });
+  }
 }
 for (const { label, f } of reqFiles) {
   try {
@@ -94,7 +109,7 @@ for (const { label, f } of reqFiles) {
     const last = rs[rs.length - 1];
     const book = (last.estBy || 0) + (last.baseline || 0);
     const err = last.input > 0 ? (((book - last.input) / last.input) * 100).toFixed(1) : '?';
-    const flag = Math.abs(Number(err)) > 10 ? ' ⚠️' : ' ✓';
+    const flag = err === '?' ? ' ?' : Math.abs(Number(err)) > 10 ? ' ⚠️' : ' ✓'; // v0.9.0-m5.6（复审 C-P3-16）：无样本不再标 ✓
     console.log(`[${label}] input=${last.input} 账面=${book} 误差 ${err}%${flag} (k̂=${Number(last.khat).toFixed(2)})`);
   } catch (e) {
     console.log(`[${label}] 读取失败: ${e.message}`);

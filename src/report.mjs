@@ -10,7 +10,7 @@ export function buildReport({ dir, ledger, diagnoser }) {
   const active = ledger ? ledger.getActiveMessages() : [];
   const blocks = ledger ? ledger.listBlocks() : [];
   const leaves = ledger ? ledger.getLeafBlocks() : [];
-  const activeTok = active.reduce((s, m) => s + m.tok, 0);
+  const activeTok = active.reduce((s, m) => s + (m.tok ?? 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：unfold 后 stub 无 tok，防「共 NaN tok」
   const leafSrcTok = leaves.reduce((s, b) => s + b.srcTok, 0);
   const leafSumTok = leaves.reduce((s, b) => s + b.sumTok, 0);
   const tiers = { 1: 0, 2: 0, 3: 0 };
@@ -23,23 +23,38 @@ export function buildReport({ dir, ledger, diagnoser }) {
     const lk = JSON.parse(readFileSync(join(dir, 'wanjuan.lock'), 'utf8'));
     const ageMin = Math.round((Date.now() - (lk.at || 0)) / 60000);
     lines.push(`根锁：pid=${lk.pid}（${ageMin} 分钟前获取，第二实例将只读）`);
-  } catch {
-    lines.push('根锁：无（无实例持锁）');
+  } catch (e) {
+    // v0.9.0-m5.6（复审 C-P2-3）：区分「无锁文件」与「锁文件损坏/半截」——后者报「无实例持锁」误导排查
+    lines.push(e?.code === 'ENOENT' ? '根锁：无（无实例持锁）' : `根锁：存在但不可读（疑似半截/损坏）：${e.message}`);
   }
   lines.push('');
   lines.push(`请求总数：${summary.total}`);
   lines.push(`总命中率：${pct(summary.hitRate)}`);
-  lines.push(`⭐ 万卷核心命中率：${pct(summary.coreHitRate)} （已剥离宿主与上游责任）`);
+  lines.push(`⭐ 万卷核心命中率：${pct(summary.coreHitRate)} （已剥离宿主/上游/环境责任）`);
   lines.push('');
   lines.push('异常 miss 责任归属：');
   lines.push(`  宿主违约 (Host)：${tok(summary.byOwner.host)} tokens`);
   lines.push(`  上游盲区 (Upstream)：${tok(summary.byOwner.upstream)} tokens`);
+  lines.push(`  环境/重启中止 (Environment)：${tok(summary.byOwner.environment ?? 0)} tokens`);
   lines.push(`  万卷自身 (Wanjuan)：${tok(summary.byOwner.wanjuan)} tokens`);
   lines.push(`  未归因 (Unattributed)：${tok(summary.byOwner.unattributed)} tokens`);
   lines.push('');
   lines.push(`活跃消息：${active.length} 条，共 ${tok(activeTok)} tok`);
   lines.push(`块总数：${blocks.length}（tier-1=${tiers[1]} tier-2=${tiers[2]} tier-3=${tiers[3]}）`);
   lines.push(`叶子块：${leaves.length}，srcTok=${tok(leafSrcTok)}，sumTok=${tok(leafSumTok)}`);
+  // v0.9.0-m5.9（复审 F3/R6-P2-1 范式）：账本降级信号入报——orphan-mut / stub-snapshot-skipped
+  // 等不再只活在内存（compactNow 会清，月报是持久可见窗口）。
+  // 复审 R7-P3-3：malformed-event 类 kind 带动态后缀去重失效，千级坏行可达数十万字符——截断展示
+  try {
+    const dg = ledger?.getDegraded?.() ?? [];
+    if (dg.length > 0) {
+      const head = dg.slice(0, 5).join('、');
+      const more = dg.length > 5 ? `……等共 ${dg.length} 条` : '';
+      lines.push(`账本降级信号：${head}${more}`);
+    }
+  } catch {
+    lines.push('账本降级信号：不可读'); // 吞错不得静默缺行（观测闭环目的）
+  }
   // v0.6.25：说明残留块文件的性质（原文可达兜底，非垃圾）
   if (blocks.length > leaves.length) lines.push(`（另有 ${blocks.length - leaves.length} 个历史块元数据留存磁盘，原文归档可 wj_search/wj_decompress 取回，不计入活跃统计）`);
   // v0.8.5 P2-5：孤儿档案计数（账本无此块的 raw/meta——折叠中断残留，reconcile 时回收）
@@ -66,6 +81,13 @@ export function reportFromDisk({ dir }) {
   if (!existsSync(reqPath)) return '== 万卷月报 ==\n\n无请求记录。';
   const text = readFileSync(reqPath, 'utf8');
   const out = [];
-  for (const line of text.split('\n')) { if (line.trim()) out.push(JSON.parse(line)); }
-  return '== 万卷月报（仅请求侧）==\n请求总数：' + out.length;
+  let bad = 0;
+  // v0.9.0-m5.6（复审 C-P2-2）：坏行语义对齐 diagnose.readAll——逐行跳过 + 计数，
+  // 不再一条坏行炸整份报告（轮转边界行最易坏）
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { bad++; }
+  }
+  const badNote = bad > 0 ? `\n（跳过坏行 ${bad} 条）` : '';
+  return '== 万卷月报（仅请求侧）==\n请求总数：' + out.length + badNote;
 }

@@ -1,4 +1,4 @@
-﻿// tools/decompress-audit.mjs
+// tools/decompress-audit.mjs
 // 只读诊断：统计 wj_decompress 调用轨迹。不写入，不改 src/。
 // 用法：node tools/decompress-audit.mjs "E:\DSH NEXT\.dsh\profiles\desktop\.wanjuan"
 import { Store } from '../src/store.mjs';
@@ -20,7 +20,8 @@ function listSessionDirs(base) {
       if (existsSync(p)) out.push(p);
     }
   }
-  if (existsSync(join(base, 'ledger.0001.jsonl'))) out.push(base);
+  // v0.9.0-m5.6（复审 C-P2-4）：对数压缩后根目录只剩 ledger.0000.jsonl（实证形态）——补查
+  if (existsSync(join(base, 'ledger.0001.jsonl')) || existsSync(join(base, 'ledger.0000.jsonl'))) out.push(base);
   return out;
 }
 

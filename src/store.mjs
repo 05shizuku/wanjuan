@@ -7,16 +7,19 @@ import { join } from 'node:path';
 const SEG_RE = /^ledger\.(\d{4})\.jsonl$/;
 
 export class Store {
-  constructor({ dir, snapshotBudget = 1000, segBytes = 100 * 1024 * 1024, blockMaxBytes = 4 * 1024 * 1024, onWarn, readOnly = false } = {}) {
+  static _compactSeq = 0; // v0.9.0-m5.6（复审 B-P2-3）：归档目录名去重序号（同毫秒两次 compact 防碰撞）
+  constructor({ dir, segBytes = 100 * 1024 * 1024, blockMaxBytes = 4 * 1024 * 1024, onWarn, readOnly = false } = {}) {
     this.dir = dir;
     this.readOnly = readOnly; // v0.8.0 根锁：只读降级实例（append/compact 拒绝写入）
-    this.snapshotBudget = snapshotBudget;
+    // v0.9.0-m5.6 复审 R-P3-6：snapshotBudget 死参数已删（v0.8.5 快照删除后的遗留）
     this.segBytes = segBytes;
     this.blockMaxBytes = blockMaxBytes;
     this.onWarn = onWarn ?? ((msg) => console.warn(`[wanjuan/store] ${msg}`));
     this.degraded = [];
     this._degradedWarned = false;
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    // v0.9.0-m5.6（复审 C-P0-1，P0）：只读实例不建目录、不清扫 tmp——审计场景（full-audit）
+    // 曾因「构造期自动压缩 + mkdir」重写被审账本；只读语义必须覆盖构造期全部副作用。
+    if (!this.readOnly && !existsSync(dir)) mkdirSync(dir, { recursive: true });
     // v0.7.7 P2-7(D)：清扫崩溃残留的 tmp 文件（>1 小时）——只读实例不扫（不写共享目录）
     if (!this.readOnly) try {
       for (const f of readdirSync(this.dir)) {
@@ -29,7 +32,8 @@ export class Store {
 
   _syncSegIndex() {
     this._segSize = undefined; // v0.9.0：卷索引变化（构造/compact/rotate 后）→ 段大小缓存失效
-    const files = readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort();
+    // v0.9.0-m5.6（复审 C-P0-1）：只读实例 + 目录缺失时兜底为空（审计不建目录）
+    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort() : [];
     this.segIndex = files.length === 0 ? 1 : Number(files[files.length - 1].match(SEG_RE)[1]);
   }
 
@@ -84,11 +88,14 @@ export class Store {
 
   // 坏行跳过不拖垮账本；首次发现坏行 warn 一次，让运维知道
   replay() {
-    const files = readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort();
+    // v0.9.0-m5.6：只读实例 + 目录缺失时返回空集（与 _syncSegIndex 同款守卫）
+    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort() : [];
     const events = [];
     this.degraded = []; // v0.6.19：每次 replay 重置（此前坏行记录跨次累积膨胀）
     for (const f of files) {
-      const text = readFileSync(join(this.dir, f), 'utf8');
+      // v0.9.0-m5.6（复审 B-P2-4）：剥 BOM——带 BOM 的卷（记事本/Out-File 改写过）首行
+      // JSON.parse 必抛，首行事件会被静默丢弃（append-only 下无处恢复）。
+      const text = readFileSync(join(this.dir, f), 'utf8').replace(/^\uFEFF/, '');
       const lines = text.split('\n');
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
@@ -121,6 +128,10 @@ export class Store {
       if (ev.k === 'msg') messages.push(ev);
       else if (ev.k === 'mut') mutated.set(ev.id, ev);
       else if (ev.k === 'fold') blocks.set(ev.block, ev);
+      // v0.9.0-m5.6（复审 B-P2-2）：unfold 必须从 blocks 里删块——否则 replay().blocks 含已展开幽灵块。
+      // 复审 R-P3-3 注记：虚拟父块无 fold 事件，blocks 无该键 → delete 本就 no-op，
+      // 与 ledger「保留父块 + degrade」的视图差异仅剩 degraded 标记（分属两层职责），不另设分支。
+      else if (ev.k === 'unfold') blocks.delete(ev.block);
       // v0.7.6 P1(C1)：形状非法事件（缺 ids/children）不得在 _reduce 抛错——构造函数无捕获。
       else if (ev.k === 'evict') { if (Array.isArray(ev.ids)) for (const id of ev.ids) evicted.add(id); }
       else if (ev.k === 'promote') {
@@ -131,7 +142,7 @@ export class Store {
   }
 
   // v0.8.5 P2-13：buildSnapshot/loadSnapshot 已删（生产零接线，M4.3 摊销压缩以更简
-    // 方式覆盖；裸写 snapshot.json 曾是故障清单盲区——删除优于预留）
+  // 方式覆盖；裸写 snapshot.json 曾是故障清单盲区——删除优于预留）
 
   writeBlock(id, obj) {
     const text = JSON.stringify(obj);
@@ -176,7 +187,9 @@ export class Store {
     renameSync(tmp, target);
     // v0.6.15 P0-6：每次压缩独立时间戳子目录——Windows renameSync 目标存在即抛
     // EEXIST，旧方案二次压缩必现并无限失败循环；新方案重名根除，且各次归档互不混淆
-    const adir = join(this.dir, 'archive', String(Date.now()));
+    // v0.9.0-m5.6（复审 B-P2-3）：目录名加 pid+单调序号——同毫秒两次 compact 在 Windows
+    // 抛 EEXIST、POSIX 静默覆盖上次归档文件。
+    const adir = join(this.dir, 'archive', `${Date.now()}-${process.pid}-${(++Store._compactSeq)}`);
     if (!existsSync(adir)) mkdirSync(adir, { recursive: true });
     // v0.8.0 增量①（复审冻结项）：归档顺序不能依赖 readdir 的隐式字母序（NTFS 惯例而非契约）
     for (const f of readdirSync(this.dir).filter((x) => SEG_RE.test(x) && x !== 'ledger.0000.jsonl').sort()) {

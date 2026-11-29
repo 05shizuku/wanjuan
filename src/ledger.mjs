@@ -16,7 +16,8 @@ export class Ledger {
     this.blocks = new Map();
     this.pendingCompress = null;
     this.degraded = [];
-    // M4.3：运行期追加计数——turn/end 跨阈值时摊销式压缩，启动永不重压大账本
+    // M4.3：运行期追加计数——turn/end 跨阈值时摊销式压缩。启动路径只在重放完成后做
+    // 一次性压缩（不额外增加一次全量重放）；v0.9.0-m5.6 措辞修正（复审 B-P3-1）。
     this._appendsSinceCompact = 0;
     const rawAppend = this.store.append.bind(this.store);
     this.store.append = (ev) => {
@@ -50,30 +51,47 @@ export class Ledger {
         if (ev.content !== undefined) m.ev.content = ev.content;
         if (ev.tok !== undefined) m.ev.tok = ev.tok; // M4：突变后 token 估算同步更新，水位不漂移
         m.ev.mutatedAt = ev.at;
+      } else {
+        this._degrade('orphan-mut'); // v0.9.0-m5.9：孤儿突变（目标不存在/未物化）可见化（模型自适应待办兑现）
       }
     } else if (ev.k === 'fold') {
+      // v0.9.0-m5.9（B-P2-3 混合态实测发现）：同块多 fold 事件（崩溃混合态：0000 极简流
+      // 携带快照/重算 span，旧卷 fold 缺这些轴）此前是整体覆盖——last-write-wins 会把
+      // 快照与 seqSpan 退化丢失。改为字段级合并：事件自有值优先，缺失回退已存值。
+      const prev = this.blocks.get(ev.block);
       const block = {
         id: ev.block, tier: ev.tier, range: ev.range,
         srcTok: ev.srcTok, sumTok: ev.sumTok,
         rawRef: ev.rawRef, note: ev.note,
-        seqSpan: ev.seqSpan || null,       // v0.6.12：宿主侧 seq 跨度（审计可追溯）
-        atRange: ev.atRange || null,       // 时间锚
-        ids: ev.ids || null,               // M3：显式 id 集合（UUID 主机的 id 字典序≠时间序）
+        seqSpan: ev.seqSpan || prev?.seqSpan || null,   // v0.6.12：宿主侧 seq 跨度（审计可追溯）
+        atRange: ev.atRange || prev?.atRange || null,   // 时间锚
+        ids: ev.ids || prev?.ids || null,               // M3：显式 id 集合（UUID 主机的 id 字典序≠时间序）
+        stubs: Array.isArray(ev.stubs) ? ev.stubs : (prev?.stubs ?? null), // v0.9.0-m5.8（根修⑥）：消息快照随块透传（引用复用事件数组——只读约定勿原地变异，防写穿 _compactionEvents 序列化副本，复审 F7）
         children: undefined, promotedInto: undefined,
       };
       this.blocks.set(ev.block, block);
       if (Array.isArray(ev.ids)) {
         // 精确集合折叠：不依赖 id 排序
         // v0.9.0-m5.2（复审①）：ids 物化消息 stub——直接 id 查找（整表扫描 270ms 违
-        // 验收 7，实测直接查找 24ms 且语义等价）。压缩流不再携带折叠消息元数据
-        // （撤销 v0.7.9 N-1）：归属由 stub 承载——wj_unfold 计数/再折叠保护/报告
-        // 统计全部满足；锚点回退 block.seqSpan。
-        // 已知取舍（复审修订 3）：stub 无 seq/at/tok——stub-unfolded 消息不参与
-        // 锚点扫描与指纹驱逐（观察项滞留）、再折叠 raw 行缺 at/tok。
+        // 验收 7，实测直接查找 24ms 且语义等价）。
+        // v0.9.0-m5.8（根修⑥）：fold 事件携带 stubs 快照（tok/at/seq）——物化 stub 不再
+        // 「三无」，月报/不变式 NaN、锚点扫描与指纹驱逐对 stub 失明、再折叠 raw 缺 at/tok
+        // 整类问题根治；旧格式 fold（无 stubs）行为与 m5.7 逐位一致。
+        const snapById = Array.isArray(ev.stubs) && ev.stubs.length > 0
+          ? new Map(ev.stubs.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]))
+          : null;
         for (const id of ev.ids) {
           const m = this.messages.get(id);
-          if (!m) this.messages.set(id, { ev: { k: 'msg', id }, status: 'folded', blockId: ev.block });
-          else if (m.status === 'active') { m.status = 'folded'; m.blockId = ev.block; }
+          if (!m) {
+            const stub = { k: 'msg', id };
+            const snap = snapById?.get(id);
+            if (snap) {
+              if (Number.isFinite(snap.tok)) stub.tok = snap.tok;
+              if (Number.isFinite(snap.at)) stub.at = snap.at;
+              if (Number.isFinite(snap.seq)) stub.seq = snap.seq;
+            }
+            this.messages.set(id, { ev: stub, status: 'folded', blockId: ev.block });
+          } else if (m.status === 'active') { m.status = 'folded'; m.blockId = ev.block; }
         }
       } else {
         // 旧语义：id 字典序区间（仅当 id 排序与时间序一致时才安全）
@@ -95,6 +113,9 @@ export class Ledger {
     } else if (ev.k === 'unfold') {
       const b = this.blocks.get(ev.block);
       if (b) {
+        // v0.9.0-m5.6（复审 B-P1-2，P1）：虚拟父块（promote 物化，range=null 无 ids）不可展开——
+        // 旧语义走 range 解构 null 抛错，历史坏事件每轮重放都 degraded。重放路径在此幂等吞掉。
+        if (b.range == null && !Array.isArray(b.ids)) { this._degrade('unfold-virtual-parent'); return; }
         if (Array.isArray(b.ids)) {
           // v0.6.15 P0-7：ids 精确展开——ids 路径 fold 的 range 端点未按字典序排序，
           // 旧区间扫描会静默空转（start > end 匹配为零），与 fold 的 ids 语义对称
@@ -141,13 +162,16 @@ export class Ledger {
   }
 
   _degrade(kind) { if (!this.degraded.includes(kind)) this.degraded.push(kind); }
+  // v0.9.0-m5.8（复审 F5）：公开降级入口——外部模块（compress 保险丝）不再触碰私有方法
+  degrade(kind) { this._degrade(kind); }
   getDegraded() { return [...this.degraded]; }
 
   recordMsg({ id, at = 0, bytes = 0, tok = 0, cls = 'text', gen = 0, content, seq }) {
     const existing = this.messages.get(id);
     // v0.6.15 P0-5：已存在（含已折叠/已驱逐）一律不再落事件——宿主重投递不污染日志
     if (existing) return existing.ev;
-    const ev = { k: 'msg', id, at, bytes, tok, cls, gen };
+    // v0.9.0-m5.6 复审 R-P3-9：非数值/负 tok 钳 0——NaN、字符串不再入账（月报「共 NaN tok」残面）
+    const ev = { k: 'msg', id, at, bytes, tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen };
     if (content !== undefined) ev.content = content;
     if (seq !== undefined) ev.seq = seq;  // M3.5：宿主会话日志序号，用于 compactRegion 区间映射
     this.store.append(ev);
@@ -158,13 +182,17 @@ export class Ledger {
   recordMut({ id, at = Date.now(), bytes, content, tok }) {
     const m = this.messages.get(id);
     if (!m) throw new InvariantError('归属唯一', `mut 目标消息 ${id} 不存在`);
-    const ev = { k: 'mut', id, at, bytes, content, ...(tok !== undefined ? { tok } : {}) };
+    // v0.9.0-m5.6（复审 B-P2-7）：突变只对活跃消息有意义——对 folded stub / evicted 的 mut
+    // 会把内容写进不可见记录上（宿主以为改了生效消息），语义三态不一。
+    if (m.status !== 'active') throw new InvariantError('归属唯一', `mut 目标消息 ${id} 状态为 ${m.status}（非 active），拒绝突变`);
+    // v0.9.0-m5.8 复审 R2-P3-4：与 recordMsg 对称钳制——mut 的 tok 非数值/负值不再直通落盘
+    const ev = { k: 'mut', id, at, bytes, content, ...(tok !== undefined ? { tok: Number.isFinite(tok) && tok >= 0 ? tok : 0 } : {}) };
     this.store.append(ev);
     this._apply(ev);
     return ev;
   }
 
-  recordFold({ block, ids, range, srcTok, sumTok, tier, rawRef, note, atRange, seqSpan }) {
+  recordFold({ block, ids, range, srcTok, sumTok, tier, rawRef, note, atRange, seqSpan, stubs }) {
     if (!rawRef) throw new InvariantError('原文可达', `fold ${block} 缺少 rawRef`);
     if (this.pendingCompress !== null && this.pendingCompress !== block) {
       throw new InvariantError('并发唯一', `已有未决 compress ${this.pendingCompress}`);
@@ -173,18 +201,30 @@ export class Ledger {
     if (Array.isArray(ids)) {
       // M3 精确集合折叠：不依赖 id 字典序（宿主 UUID id 的时间序与字典序无关）
       if (ids.length === 0) throw new InvariantError('归属唯一', `fold ${block} 的 ids 为空`);
-      let found = 0;
+      // v0.9.0-m5.8（根修⑥）：stubs 前置校验（append 先于校验的坏事件落盘问题族，B-P2-1 范式）
+      // 形状 + 语义双查（复审 F2）：孤儿 id（不在 ids 中）/重复 id 一律拒绝
+      if (stubs !== undefined) {
+        if (!Array.isArray(stubs) || stubs.some((s) => !s || typeof s.id !== 'string')) {
+          throw new InvariantError('归属唯一', `fold ${block} 的 stubs 非法（须为 {id,...} 数组）`);
+        }
+        const idSet = new Set(ids);
+        const seenStubs = new Set();
+        for (const s of stubs) {
+          if (!idSet.has(s.id)) throw new InvariantError('归属唯一', `fold ${block} 的 stubs 含孤儿 id（不在 ids 中）：${s.id}`);
+          if (seenStubs.has(s.id)) throw new InvariantError('归属唯一', `fold ${block} 的 stubs 含重复 id：${s.id}`);
+          seenStubs.add(s.id);
+        }
+      }
       for (const id of ids) {
         const m = this.messages.get(id);
         if (!m) throw new InvariantError('归属唯一', `消息 ${id} 不存在`);
         if (m.status === 'folded') throw new InvariantError('归属唯一', `消息 ${id} 已属于块 ${m.blockId}`);
         if (m.status === 'evicted') throw new InvariantError('归属唯一', `消息 ${id} 已 evict`);
-        found++;
       }
-      if (found === 0) throw new InvariantError('归属唯一', `fold ${block} 的 ids 无活跃消息`);
       const ev = { k: 'fold', block, ids: [...ids], range: [ids[0], ids[ids.length - 1]],
         srcTok, sumTok, tier, rawRef,
         ...(seqSpan ? { seqSpan } : {}),
+        ...(Array.isArray(stubs) && stubs.length > 0 ? { stubs } : {}),
         ...(note ? { note } : {}), ...(atRange ? { atRange } : {}) };
       this.store.append(ev);
       this._apply(ev);
@@ -216,6 +256,12 @@ export class Ledger {
     if (!['context', 'file', 'repair'].includes(why)) {
       throw new InvariantError('原文可达', `unfold why 非法：${why}`);
     }
+    // v0.9.0-m5.6（复审 B-P1-2）：append 前校验——虚拟父块不可展开（否则坏事件落盘、
+    // 重放永久 degraded）。要恢复层级内容请 unfold 其叶子块（wj_decompress 已支持父块递归）。
+    const target = this.blocks.get(block);
+    if (target && target.range == null && !Array.isArray(target.ids)) {
+      throw new InvariantError('原文可达', `块 ${block} 是晋升虚拟父块（无独立原文区间），不可 unfold；请 unfold 其叶子块`);
+    }
     const ev = { k: 'unfold', block, why };
     this.store.append(ev);
     this._apply(ev);
@@ -226,6 +272,10 @@ export class Ledger {
     if (!['reconcile', 'host-compact'].includes(why)) {
       throw new InvariantError('归属唯一', `evict why 非法：${why}`);
     }
+    // v0.9.0-m5.6（复审 B-P2-1）：append 前校验 ids 形状——坏事件落盘会在重放时抛错且无自愈
+    if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => typeof id === 'string' && id)) {
+      throw new InvariantError('归属唯一', `evict ids 非法（须为非空字符串数组）`);
+    }
     const ev = { k: 'evict', ids, why };
     this.store.append(ev);
     this._apply(ev);
@@ -235,6 +285,10 @@ export class Ledger {
   recordPromote({ parent, children, srcTok, sumTok, tier }) {
     if (!Array.isArray(children) || children.length === 0) {
       throw new InvariantError('归属唯一', `promote ${parent} 缺少子块`);
+    }
+    // v0.9.0-m5.6（复审 B-P2-1）：children 元素类型校验——非法元素会静默落成幽灵引用
+    if (!children.every((c) => typeof c === 'string' && c)) {
+      throw new InvariantError('归属唯一', `promote ${parent} 的 children 含非法元素（须为非空字符串）`);
     }
     // 时间锚：所有 children 的 atRange 并集
     let atMin = Infinity, atMax = -Infinity;
@@ -282,7 +336,7 @@ export class Ledger {
       if (b.range == null && !b.ids) continue;
       const span = spanByBlock.get(b.id) ?? (b.seqSpan ?? null); // v0.6.12 审计增强
       out.push({ k: 'fold', block: b.id, tier: b.tier, range: b.range, srcTok: b.srcTok, sumTok: b.sumTok, rawRef: b.rawRef,
-        ...(b.ids ? { ids: b.ids } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
+        ...(b.ids ? { ids: b.ids } : {}), ...(b.stubs ? { stubs: b.stubs } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
     }
     if (evictedIds.length > 0) out.push({ k: 'evict', ids: evictedIds }); // v0.7.9 N-1：驱逐状态随流恢复
     for (const b of this.blocks.values()) {
@@ -304,10 +358,14 @@ export class Ledger {
     this.degraded.length = 0;
     this._replay();
     this._appendsSinceCompact = 0;
+    this.pendingCompress = null; // v0.9.0-m5.6（复审 B-P1-4）：压缩重放后 pending 一律复位
     return { before, after: events.length };
   }
 
   setPendingCompress(blockId) { this.pendingCompress = blockId; }
+  // v0.9.0-m5.6（复审 B-P1-4，P1）：pending 必须有清除路径——只 set 不 clear 时，一旦折叠流程
+  // 中途抛错，此后所有不同 block 的 recordFold 永久卡死（直到重启）。生产接线见 compress.mjs。
+  clearPendingCompress() { this.pendingCompress = null; }
 
   getActiveMessages() {
     const out = [];
@@ -323,7 +381,7 @@ export class Ledger {
   getLeafBlocks() { return [...this.blocks.values()].filter((b) => !b.promotedInto); }
 
   assertInvariants() {
-    const activeTok = this.getActiveMessages().reduce((s, m) => s + m.tok, 0);
+    const activeTok = this.getActiveMessages().reduce((s, m) => s + (m.tok ?? 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：stub 无 tok，防 NaN
     const leafTok = this.getLeafBlocks().reduce((s, b) => s + b.srcTok, 0);
     const totalTok = activeTok + leafTok;
 
@@ -345,4 +403,4 @@ export class Ledger {
 
     return { activeTok, leafTok, totalTok, blocks: this.blocks.size, messages: this.messages.size };
   }
-}// CANARY-PWSH-2043674422
+}

@@ -28,22 +28,28 @@ export { NudgeManager } from './nudge.mjs';
 export { estimateTok } from './tokenizer.mjs';
 export { Philosophy, PHILOSOPHY_KEEP_DROP } from './philosophy.mjs';
 
-export const DEFAULT_MODELS = JSON.parse(
-  readFileSync(fileURLToPath(new URL('./models.json', import.meta.url)), 'utf8')
-);
+// v0.9.0-m5.6（复审 A-P3）：models.json 缺失/损坏时不再 import 即崩——空表降级
+// （unknown-model 走 128K 保守预算）+ loud warn
+export const DEFAULT_MODELS = (() => {
+  try {
+    return JSON.parse(readFileSync(fileURLToPath(new URL('./models.json', import.meta.url)), 'utf8'));
+  } catch (e) {
+    console.warn(`[wanjuan] models.json 不可读（${e?.message ?? e}），按空模型表降级`);
+    return {};
+  }
+})();
 
 export function createWanjuan({
   dir,
   models = DEFAULT_MODELS,
-  snapshotBudget,
   segBytes,
   readOnly, // v0.8.0 根锁：只读降级实例
   nudgeOptions,
   compactionThreshold,
 } = {}) {
   if (!dir) throw new Error('createWanjuan: dir 必填');
-  
-  const store = new Store({ dir, snapshotBudget, segBytes, readOnly });
+
+  const store = new Store({ dir, segBytes, readOnly });
   const ledger = new Ledger({ store, compactionThreshold });
   const estimator = new Estimator({ models });
   const diagnoser = new Diagnoser({ dir, readOnly });

@@ -15,6 +15,7 @@ export class Estimator {
     this.onWarn = onWarn ?? (() => {});
     this.calib = new Map();
     this.degraded = [];
+    this.readOnly = false; // v0.9.0-m5.6 复审 R-P3-4：由宿主侧（dsh.mjs）注入，只读实例不落盘校准
   }
 
   getDegraded() { return [...this.degraded]; }
@@ -44,11 +45,12 @@ export class Estimator {
     const info = this._lookupModel(provider, model);
     const prior = info.khatPrior ?? 1.0;
     const rec = this.calib.get(this._key(provider, model));
-    if (!rec || rec.n === 0) return prior;
-    if (rec.n < MIN_SAMPLES) {
-      return (rec.n * rec.khatObserved + PRIOR_WEIGHT_M * prior) / (rec.n + PRIOR_WEIGHT_M);
-    }
-    return rec.khatObserved;
+    let khat;
+    if (!rec || rec.n === 0) khat = prior;
+    else if (rec.n < MIN_SAMPLES) khat = (rec.n * rec.khatObserved + PRIOR_WEIGHT_M * prior) / (rec.n + PRIOR_WEIGHT_M);
+    else khat = rec.khatObserved;
+    // v0.9.0-m5.6（复审 B-P1-1）：出口兜底——任何路径产出非有限值一律回先验，杜绝 NaN 传播
+    return Number.isFinite(khat) && khat > 0 ? khat : prior;
   }
 
   // v0.7.9 P1-2：挂载 k̂ 校准持久化文件——EMA 状态跨重启回灌，重启不再冷启动
@@ -58,8 +60,25 @@ export class Estimator {
     this.calibFile = path;
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8'));
-      for (const [k, rec] of Object.entries(raw)) this.calib.set(k, rec);
-    } catch {}
+      // v0.9.0-m5.6（复审 B-P1-1，P1）：逐条形状校验——坏条目（khatObserved 非有限数 /
+      // n 非非负整数）曾直接入表 → getKhat 返回 undefined → estFinal=NaN → fits 恒 false
+      // 水位永久失效，且 NaN 会被 observeUsage 回写持久化、重启不自愈。
+      for (const [k, rec] of Object.entries(raw)) {
+        // v0.9.0-m5.6 复审 R-P2-1：范围校验——持久化值必来自写入侧 [0.5, 5.0] 钳制域，
+        // 域外（手编/外部污染）= 垃圾：k̂=1e-300 会让 estFinal≈1 → 水位永不触发（溢出风险方向）
+        // 且零 degraded 信号。形状+范围双查，域外一律丢弃回先验。
+        if (rec && typeof rec === 'object' && Number.isFinite(rec.khatObserved) && rec.khatObserved >= 0.5 && rec.khatObserved <= 5.0
+            && Number.isInteger(rec.n) && rec.n >= 0) {
+          this.calib.set(k, rec);
+        } else {
+          this._degrade('calib-corrupt');
+          this._warn(`k̂ 校准条目非法已跳过（先验兜底）: ${k}`);
+        }
+      }
+    } catch (e) {
+      this._degrade('calib-unreadable');
+      this._warn(`k̂ 校准文件不可读（先验兜底）: ${e?.message ?? e}`); // v0.9.0-m5.6：静默吞改为 loud
+    }
   }
 
   getCalibrationState(provider, model) {
@@ -81,9 +100,14 @@ export class Estimator {
     }
     // v0.7 baseline 附加量模型：k̂ 只吸收「估算误差」（残差 = input − baseline，应 ≈ estRaw），
     // 结构性开销（system/tools/挂载前历史）由 baseline 加法吸收——两者解耦，EMA 快速收敛。
-    // input 低于 baseline（宿主压缩了账本不知道的内容）时残差按 0 处理（k̂ 不会变负）。
-    // v0.6.30 的 [0.5, 5.0] 钳制保留为安全网（baseline 模型下应极少触发——可观测信号）。
-    const residual = Math.max(0, usageInputTokens - baseline);
+    // v0.9.0-m5.6（复审 B-P1-3，P1）：残差≤0 = 无信息样本（宿主压缩了账本不知道的内容），
+    // 必须跳过而非记 k̂=0.5 强证据——旧语义连续 10 次即把 k̂ 从 ~1.0 拉到 ~0.7，estFinal
+    // 系统性偏低 → 水位偏晚折叠（危险方向）。[0.5, 5.0] 钳制仍保留为其余样本的安全网。
+    if (usageInputTokens - baseline <= 0) {
+      this._degrade('nonpositive-residual');
+      return false;
+    }
+    const residual = usageInputTokens - baseline;
     const rawObserved = residual / estRaw; // KAHAT-SAMPLE-DIVISION（CI：本文件唯一除法）
     const observed = Math.max(0.5, Math.min(5.0, rawObserved));
     if (rawObserved !== observed) this._degrade('khat-observed-clipped');
@@ -92,8 +116,9 @@ export class Estimator {
     rec.khatObserved = rec.n === 0 ? observed : (1 - PRIOR_ALPHA) * rec.khatObserved + PRIOR_ALPHA * observed;
     rec.n += 1;
     this.calib.set(key, rec);
-    // v0.7.9 P1-2：节流落盘（30s）
-    if (this.calibFile && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000) {
+    // v0.7.9 P1-2：节流落盘（30s）；v0.9.0-m5.6 复审 R-P3-4：readOnly 标志落实——
+    // 只读实例不落 k̂ 校准（此前 dsh 设了标志但此处不读，直用 API 会绕过只读契约）
+    if (this.calibFile && !this.readOnly && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000) {
       this._calibLastSave = Date.now();
       try {
         const obj = {};
@@ -116,8 +141,12 @@ export class Estimator {
 
     for (const m of request.messages) {
       // v0.7.6 P2(C1)：负 tok（宿主直传任意值）会使 estFinal 为负 → fits 恒真 → 水位失效。钳 0 + 记 degrade。
-      if ((m.tok ?? 0) < 0) this._degrade('negative-tok');
-      const tok = Math.max(0, m.tok ?? 0);
+      // v0.9.0-m5.6（复审 B-P2-8）：非有限 tok（NaN 等）同样钳 0 + degrade——旧代码 NaN 穿透
+      // → estRaw=NaN → estFinal=NaN → fits 恒 false，无任何告警。
+      const rawTok = m.tok ?? 0;
+      if (!Number.isFinite(rawTok)) this._degrade('bad-tok');
+      else if (rawTok < 0) this._degrade('negative-tok');
+      const tok = Number.isFinite(rawTok) && rawTok > 0 ? rawTok : 0;
       const cls = m.cls;
       const isHistory = m.history === true;
 

@@ -10,16 +10,22 @@
     "./estimate": "./src/estimate.mjs",
     "./store": "./src/store.mjs",
     "./ledger": "./src/ledger.mjs",
-    "./observe": "./src/observe.mjs",
-    "./fingerprint": "./src/fingerprint.mjs",
     "./diagnose": "./src/diagnose.mjs",
     "./report": "./src/report.mjs",
     "./models": "./src/models.json",
-    "./tokenizer": "./src/tokenizer.mjs"
+    "./tokenizer": "./src/tokenizer.mjs",
+    "./gate": "./src/gate.mjs",
+    "./nudge": "./src/nudge.mjs",
+    "./blocks": "./src/blocks.mjs",
+    "./compress": "./src/compress.mjs",
+    "./restore": "./src/restore.mjs",
+    "./philosophy": "./src/philosophy.mjs",
+    "./lock": "./src/lock.mjs"
   },
   "files": [
     "src/",
     "test/",
+    "tools/",
     "README.md",
     "DESIGN.md",
     "dsh.bundle.patch.yml"

@@ -1,12 +1,12 @@
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 // src/dsh.mjs
 import { createHash } from 'node:crypto';
 // 万卷 DSH 插件。2026-11-14 真机契约最终修正：
 //  - 不注册 ctx.on('llm/stream')。
 //  - 工具定义使用 parameters 字段。
 //  - render 签名修正为 (_args, value) => value，防止宿主把 args 误当返回值处理导致 content.some 崩溃。
-import { readFileSync, writeFileSync, appendFileSync, statSync, existsSync, renameSync, readdirSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, appendFileSync, statSync, existsSync, renameSync, readdirSync, mkdirSync, readlinkSync, realpathSync } from 'node:fs';
+import { join, isAbsolute, dirname, resolve } from 'node:path';
 import { createWanjuan, PHILOSOPHY_KEEP_DROP } from './index.mjs';
 import { buildReport } from './report.mjs';
 import { LockManager } from './lock.mjs'; // v0.8.0 根锁
@@ -27,6 +27,8 @@ export const inject = ['tools', 'compaction', 'llm']; // v0.7.7 P2-12(D)：裁�
 export const Config = z.object({
   dir: z.string().default('.wanjuan').description('数据目录（相对 profile 根；改动会迁移会话归属，建议保持默认）'),
   shadowMode: z.boolean().default(false).description('影子模式：只记账不折叠（写类工具与桥接全部停用）'),
+  logToFile: z.boolean().default(true).description('日志落盘审计（wanjuan.log.jsonl 256KB 轮转）；false 仅内存日志环'), // v0.9.0-m5.6（复审 A-P2-5/L1-11）：消费键补入声明面
+  windowTtlMs: z.natural().description('窗口缓存 TTL ms（默认 1800000=30 分钟；宿主配置突变嗅探周期）'), // v0.9.0-m5.6：同上
   compactionThreshold: z.natural().description('账本事件自压缩阈值（默认 5000）'),
   bridgeTimeoutMs: z.number().description('桥接超时基线 ms（默认 180000；大 span 按 srcTok 动态放大）'),
   bridgeTimeoutPerTokMs: z.number().description('每 srcTok 追加的超时 ms（默认 1 ≈ 保守 1000 tok/s 吞吐）'),
@@ -66,7 +68,7 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
   return { input: 0, cached: 0, degraded: 'usage-shape-unknown' };
 }
 
-function recordOne(wj, message, at, seq) {
+function recordOne(wj, message, at, seq, plugin = null, sid = null) {
   if (!message) return;
   const id = message.id ?? nextMsgId();
   // M4：宿主突变吸收——同一 id 重复投递且内容变化时走 mut 事件（追加，绝不改写历史）
@@ -77,13 +79,15 @@ function recordOne(wj, message, at, seq) {
     if (oldC !== null && newC !== null && oldC !== newC) {
       try {
         wj.ledger.recordMut({ id, at: at ?? Date.now(), bytes: Buffer.byteLength(newC), content: message.content, tok: estimateTok(message.content) });
+        if (plugin && sid) plugin._mutObservedAt?.set(sid, Date.now()); // v0.9.0-m5.7：突变观测打点（rewrite 归因信号）
         return;
       } catch {}
     }
   }
   wj.ledger.recordMsg({
     id,
-    tok: message.tok ?? estimateTok(message.content),
+    // v0.9.0-m5.8 复审 R2-P3-5：字符串数字 tok 无损归一（"123"→123），非数值才回退估算
+    tok: Number.isFinite(Number(message.tok)) && Number(message.tok) >= 0 ? Number(message.tok) : estimateTok(message.content),
     content: message.content,
     role: message.role,
     at: at ?? message.at ?? 0,
@@ -113,6 +117,10 @@ this._hostSessions = new Map(); // v0.7.7 P1-4(D)：sessionId→Session——单
 this._lastUsageRecord = new Map(); // v0.7.7 P1-8(D)：会话最近一次 provider/model 记录（turn/end 免全量读盘）
 this._lastFpProbeMap = new Map(); // v0.7.7 E2-4：每会话独立 10 分钟探针配额（全局槽让多会话互相吃配额）
 this._turnCounters = new Map(); // v0.7.7 E2-5：每会话独立 turn 计数（跨会话共享会代偿降频/陈旧判定）
+this._lastDiagRecord = new Map(); // v0.9.0-m5.7：会话最近一条遥测缓存（归因时序上下文；undefined=未读盘，null=读盘无记录）
+this._lastFoldAt = new Map(); // v0.9.0-m5.7：会话最近一次账本折叠时刻（compress-repay 归因窗口）
+this._mutObservedAt = new Map(); // v0.9.0-m5.7：会话最近一次 mut 突变吸收时刻（rewrite 归因信号）
+this._lastWindow = new Map(); // v0.9.0-m5.9：会话最近解析窗口（切窗主动预警基线）
   }
 
   pushLog(level, msg) {
@@ -138,7 +146,11 @@ this._turnCounters = new Map(); // v0.7.7 E2-5：每会话独立 turn 计数（�
       try {
         if (statSync(path).size > 262144) {
           const tail = readFileSync(path, 'utf8').trim().split('\n').slice(-100);
-          writeFileSync(path, tail.join('\n') + '\n' + line, 'utf8');
+          // v0.9.0-m5.9（复审 A-P3）：轮转原子化（tmp+rename，对齐 diagnose.record 同款）——
+          // 裸截断重写的崩溃窗口正是坏行来源
+          const rtmp = path + '.tmp';
+          writeFileSync(rtmp, tail.join('\n') + '\n' + line, 'utf8');
+          renameSync(rtmp, path);
           return;
         }
       } catch {}
@@ -177,7 +189,11 @@ this._turnCounters = new Map(); // v0.7.7 E2-5：每会话独立 turn 计数（�
           const mt = join(this.dir, `.dirmapping-${Date.now()}.tmp`);
           writeFileSync(mt, JSON.stringify(Object.fromEntries(this._dirMapping)), 'utf8');
           renameSync(mt, join(this.dir, 'dirmapping.json'));
-        } catch {}
+        } catch (e) {
+          // v0.9.0-m5.6（复审 A-P2-2）：写失败不得静默——映射丢失会在重启后重算，
+          // 非 owner 会话可能从 <base>-<hash> 漂移回 <base>，旧账本目录随之不可达。
+          this.pushLog('warn', `dirmapping.json 持久化失败（重启后映射重算，旧会话目录可能不可达）：${e.message}`);
+        }
       }
       const sid = mapped; // 下游沿用原名
       const sessionDir = legacyReady ? this.dir : (ownerSid === key ? this.dir : join(this.dir, 'sessions', sid));
@@ -196,6 +212,11 @@ this._turnCounters = new Map(); // v0.7.7 E2-5：每会话独立 turn 计数（�
         }
       }
       const wj = createWanjuan({ dir: sessionDir, compactionThreshold: this.config?.compactionThreshold, readOnly: this.readOnly }); // v0.8.0 根锁：只读降级透传
+      // v0.9.0-m5.9（复审 R6-P2-1）：orphan-mut 信号消费——重放发现的孤儿突变 loud 一次
+      // （compactNow 会清 degraded，构造后立即查是唯一可靠窗口）
+      if (wj.ledger.getDegraded().includes('orphan-mut')) {
+        this.pushLog('warn', '账本重放发现孤儿突变事件（目标消息不存在，已跳过）——可能来自损坏或手写账本');
+      }
       this._loadLearnedInto(wj); // 模型学习是全局知识，注入每个新会话
       this._attachCalibInto(wj, key, sessionDir); // v0.7.9 P1-2：k̂ 校准 + baseline/lastRealInput 回灌
       let bridgeStatus = {};
@@ -290,6 +311,8 @@ this._turnCounters = new Map(); // v0.7.7 E2-5：每会话独立 turn 计数（�
       // 手动路径也补 sumTok（此前只有自动折叠路径传了）
       sumTok: estimateTok(manualSummary), // P0-8 + P2：单消息场景 estRaw ≡ tok，直用 estimateTok 不触发 unknown-model degrade
     });
+    this._lastFoldAt?.set(sid, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点；类方法内用 this）
+    if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) this.pushLog('warn', '折叠规模超 2 万条——本块未携带消息快照（stub 三无退化，字节防膨胀保险丝）'); // 复审 F3：保险丝信号 loud
     // M3.5：手动折叠后同样桥接宿主原生压缩（1M 大窗口下自然折叠稀少，
     // 手动路径同时是 M3.5 的实时验证通路）。
     const newBlock = wj.ledger.listBlocks().find((b) => !before.has(b.id));
@@ -560,6 +583,13 @@ function buildTools(plugin) {
         }
         if (count === 0) return `块 ${args.blockId} 当前没有折叠中的消息（可能已恢复过或不存在）`;
         wj.ledger.recordUnfold({ block: args.blockId, why: 'repair' });
+        // v0.9.0-m5.9（F1 伴随）：修复路径同样回灌 content 轴（读本块 raw 填内存 ev，不落盘）——
+        // 否则「unfold(repair) → 再折叠」同样丢 content 轴（decompress 路径的残余面）
+        try {
+          wj.restorer.enrichFromRaw(wj.blocks.readRaw(args.blockId));
+        } catch (e) {
+          this.pushLog('log', `[unfold] content 回灌跳过（raw 不可读：${e.message}）——原文可达由 raw 归档兜底`); // 复审 R6-P3-④：不再静默吞错
+        }
         return `✅ 已恢复 ${count} 条消息为活跃（纯账本记账：原文未投递上下文；水位判定走真实 input，不会因此误折叠）`;
       }
     ),
@@ -617,13 +647,21 @@ function buildTools(plugin) {
         try {
           monthly = '\n\n' + buildReport({ dir: wj.dir, ledger: wj.ledger, diagnoser: wj.diagnoser });
         } catch (e) { monthly = '\n\n月报生成失败：' + e.message; }
-        return `万卷报告：requests.jsonl 累计 ${total} 条${span}${warn}。${logTail}${deepLog}${monthly}`;
+        // v0.9.0-m5.9（P0 静默只读教训闭环）：实例状态入报——readOnly/shadowMode/根锁/原因
+        // 一个 report 就能发现「静默只读瘫痪」这类问题（第 1 轮 P0-1 的事故复盘）
+        let lockLine = '';
+        try {
+          const lk = plugin._lock;
+          lockLine = `本实例：readOnly=${plugin.readOnly}${plugin.shadowMode ? '，shadowMode=true' : ''}${lk ? `，根锁=${lk.acquired ? '已持有' : '未持有'}` : '，根锁状态未知'}${plugin.readOnly && lk?.reason ? `（${lk.reason}）` : ''}`;
+        } catch {}
+        return `万卷报告：${lockLine}\nrequests.jsonl 累计 ${total} 条${span}${warn}。${logTail}${deepLog}${monthly}`;
       }
     ),
   ];
 }
 
 export function apply(ctx, config = {}) {
+
   // v0.7.6 P1(C2)：幂等 apply——ctx.on 是累加语义，重复 apply 会双监听：双 Store 交错追加、
   // 同批消息折成双块、nudge 每 turn 双注入。
   if (ctx._wj) {
@@ -632,11 +670,42 @@ export function apply(ctx, config = {}) {
   }
   // v0.7.7 P2-4(D)：config.dir 校验——缺失时 join(undefined) 会在每个事件上炸 catch，
   // 且 catch 块自身再炸一次（existsSync(join(...))），冒泡成每事件一条 warn。
+  // 2026-11-28（DSH Desktop 2.0.18 迁移真机）：新版宿主不传 dir（bundle patch 未应用），
+  // 旧逻辑「缺失即影子」会把真账本晾在一边写系统临时目录。现在先补默认 .wanjuan，
+  // 交给下面的锚定逻辑去找 profile；锚不上才落影子兜底。
   if (!config || typeof config.dir !== 'string' || !config.dir.trim()) {
-    console.warn('[wanjuan] ⚠️ config.dir 缺失或非法——进入影子模式（只记账不折叠，数据写系统临时目录）');
-    config = { ...config, dir: join(tmpdir(), 'wanjuan-shadow-noconfig'), shadowMode: true };
+    console.warn('[wanjuan] config.dir 缺失——按默认 .wanjuan 锚定 profile（DSH Desktop 2.0 迁移口径）');
+    config = { ...(config ?? {}), dir: '.wanjuan' };
   }
-  // v0.8.0 第一批（根锁）：插件级 LockManager——同一根目录的第二个实例降级只读，
+  // 2026-11-28（DSH Desktop 2.0.18 迁移真机）：新版宿主把 bundle patch 的相对 dir 原样
+  // 透传，join() 落进进程 cwd（真机：mkdir 'C:\Windows\system32\.wanjuan' 被拒）。
+  // 这里自补解析：相对 dir 锚定到「哪个 profile 的 node_modules 里有 wanjuan」——
+  // 直接看存在性，不玩 realpath 比对（2026-11-28 第二版：比对版在宿主里静默失败）。
+  if (config && typeof config.dir === 'string' && config.dir.trim() && !isAbsolute(config.dir)) {
+    const home = String(process.env.DSH_HOME ?? '').trim() || join(homedir(), '.dsh');
+    const profilesDir = join(home, 'profiles');
+    let anchor = null;
+    try {
+      const all = readdirSync(profilesDir).map((p) => join(profilesDir, p));
+      const withWj = all.filter((p) => existsSync(join(p, 'node_modules', 'wanjuan')));
+      // v0.9.0-m5.6（复审 L1-3）：多 profile 都装了 wanjuan 时 readdir 顺序不可靠——
+      // 优先选已有 .wanjuan 数据目录的（数据连续性）；仍多于一个时全部列出供排查。
+      const withData = withWj.filter((p) => existsSync(join(p, '.wanjuan')));
+      anchor = (withData[0] ?? withWj[0]) ?? null;
+      if (withWj.length > 1) console.warn('[wanjuan] 多个 profile 含 wanjuan（' + withWj.length + ' 个），锚定: ' + anchor + '；全部: ' + withWj.join(' , '));
+    } catch {
+      /* profiles 目录读不到：走影子兜底 */
+    }
+    if (anchor) {
+      const oldDir = config.dir;
+      config = { ...config, dir: join(anchor, oldDir) };
+      console.warn('[wanjuan] relative dir anchored to profile: ' + config.dir + ' (was ' + oldDir + ')');
+    } else {
+      console.warn('[wanjuan] WARN cannot anchor relative dir, DSH_HOME=' + home + ', falling back to shadow');
+      // v0.9.0-m5.6（复审 A-P2-1）：兜底目录按进程唯一（_boot），多进程/多测试并发不再互踩根锁
+      config = { ...config, dir: join(tmpdir(), `wanjuan-shadow-${_boot}`), shadowMode: true };
+    }
+  }  // v0.8.0 第一批（根锁）：插件级 LockManager——同一根目录的第二个实例降级只读，
   // 双写撕裂在入口处根绝。半截锁先等再读；无法确认持有者死亡宁可只读（复审冻结方案）。
   const lock = new LockManager({ dir: config.dir, bootId: _boot, onWarn: (m) => console.warn(m) });
   lock.acquire();
@@ -645,6 +714,7 @@ export function apply(ctx, config = {}) {
     console.warn('[wanjuan] 本实例以只读模式运行（根目录锁被其他进程持有）：账本事件不入账、折叠/桥接停用；wj_report / wj_search / wj_decompress(file) 仍可用');
   }
   const plugin = new WanjuanPlugin({ config });
+  plugin._lock = lock; // v0.9.0-m5.9：锁状态入插件（wj_report 只读/锁段数据源，P0 静默只读教训）
   ctx._wj = plugin;
 
   // M4.5：启动环境探针——压缩服务缺失时大声告知，避免静默待机
@@ -723,8 +793,31 @@ export function apply(ctx, config = {}) {
         }
       }
     } catch {}
+    // v0.9.0-m5.7 归因扩展：组装 classifyMiss 时序上下文。prev 取内存缓存，
+    // 进程内首次（undefined）读盘一次（lastRecord 尾读）并缓存——不放请求热路径。
+    let prevRec = plugin._lastDiagRecord?.get(sessionId);
+    if (prevRec === undefined) {
+      try { prevRec = wj.diagnoser.lastRecord() ?? null; } catch { prevRec = null; }
+      plugin._lastDiagRecord?.set(sessionId, prevRec);
+    }
+    const mutAt = plugin._mutObservedAt?.get(sessionId) ?? 0;
+    const foldAt = plugin._lastFoldAt?.get(sessionId);
+    const missContext = {
+      bootChanged: !!prevRec && prevRec.boot !== _boot,
+      modelChanged: !!prevRec && ((prevRec.provider ?? '') !== (provider ?? '') || (prevRec.model ?? '') !== (model ?? '')),
+      rewriteObserved: mutAt > (prevRec?.t ?? 0),
+      recentFoldAt: foldAt,
+      prevT: prevRec?.t,
+      prevEstFinal: prevRec?.estBy,
+      prevInput: prevRec?.input,
+      prevCached: prevRec?.cached,
+      nowT: Date.now(),
+    };
+    // v0.9.0-m5.8 复审 R2-P3-1：折叠打点一次性消费（回归设计稿「折叠后首请求」语义）——
+    // 旧实现只设不清，折叠后 120s 内所有 miss 都进 EXPECTED 桶，窗口内真实异常会被吞没
+    if (foldAt !== undefined) plugin._lastFoldAt?.delete(sessionId);
     try {
-      wj.diagnoser.record({
+      const recOut = wj.diagnoser.record({
         usage: usageObj,
         provider,
         model,
@@ -733,7 +826,10 @@ export function apply(ctx, config = {}) {
         calibrating: est?.calibrating,
         degraded: [...wj.estimator.getDegraded(), ...(u.degraded ? [u.degraded] : [])], // v0.7.9 N-2：usage 形态漂移信号入档
         baseline,
+        context: missContext,
+        boot: _boot, // v0.9.0-m5.7：boot 戳入档（restart 归因 + 跨进程追溯）
       });
+      if (recOut) plugin._lastDiagRecord?.set(sessionId, recOut); // v0.9.0-m5.7：遥测缓存前滚
     } catch (e) {
       plugin.pushLog('warn', `diagnoser.record fail: ${e.message}`);
     }
@@ -1103,9 +1199,11 @@ export function apply(ctx, config = {}) {
               const repaired = await busyLockRepair(session, sid); // v0.7.6：带 sid 判宽限窗
               if (repaired) {
                 try {
-                  const res = await svc.compactRegion(startSeq, endSeq, agent, ac.signal);
+                  // v0.9.0-m5.6（复审 A-P1-2，P1）：重试使用锚点重解析后的有效区间——
+                  // 宿主表面漂移后原入参区间必失败，白耗一次宿主调用。
+                  const res = await svc.compactRegion(effStart, effEnd, agent, ac.signal);
                   markBridge(sid, blockId, 'ok');
-                  plugin.pushLog('log', `M3.5：宿主原生压缩完成（遗留锁解锁后重试，seq ${startSeq}→${endSeq}）`);
+                  plugin.pushLog('log', `M3.5：宿主原生压缩完成（遗留锁解锁后重试，seq ${effStart}→${effEnd}）`);
                   return;
                 } catch (retryErr) {
                   msg = String(retryErr?.message ?? retryErr);
@@ -1116,12 +1214,8 @@ export function apply(ctx, config = {}) {
             plugin.pushLog('log', `M3.5：宿主压缩在途（${msg.slice(0, 80)}），挂起重试`);
             return;
           }
-          // v0.7.6 P0-2(C2)：撞锁发生在宽限窗内 → 孤儿压缩还占着宿主锁，挂起重试而非终态失败。
-          if (msg.includes('compaction lock is already active') && Date.now() < (plugin._bridgeLimbo?.get(sid) ?? 0)) {
-            markBridge(sid, blockId, 'pending', 'deferred: 孤儿压缩宽限窗内（先前的超时桥接可能仍在宿主侧运行），稍后重试');
-            plugin.pushLog('log', 'M3.5：撞锁但处于孤儿压缩宽限窗——挂起重试');
-            return;
-          }
+          // v0.9.0-m5.6（复审 L1-5）：原「宽限窗内撞锁挂起」分支已删除——上方锁分支对同类
+          // 消息必 return，此处原为不可达死代码；宽限窗语义由上方 pending 挂起路径承载。
           // v0.6.4 失败分类：终态不重试（自动补桥才不会每轮空耗一次 LLM 摘要）
           if (msg.includes('not found in surface')) markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐');
           else if (msg.includes('context length') || msg.includes('maximum context') || msg.includes('too long')) markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); // v0.7.3 超窗口降级
@@ -1155,7 +1249,7 @@ export function apply(ctx, config = {}) {
         if (r && !r.includes('没有需要补桥') && !r.startsWith('跳过') && !r.includes('已终态')) plugin.pushLog('log', `自动补桥：\n${r}`);
         return r;
       })
-      .catch(() => '');
+      .catch((e) => { plugin.pushLog('warn', `自动补桥执行失败：${e?.message ?? e}`); return ''; }); // v0.9.0-m5.6（复审 A-P2-6）：吞异常改为 loud
   };
   // 桥接状态已在 getOrCreate 创建会话时按会话加载（v0.6.19 多会话隔离）
 
@@ -1214,19 +1308,30 @@ export function apply(ctx, config = {}) {
       //   assistant/message  → data.message + data.usage（provider/model 在 message.source）
       //   tool/result        → data.message（ToolResultMessage）
       if (ev.type === 'user/message') {
-        recordOne(wj, ev.data, ev.time, ev.seq);
+        recordOne(wj, ev.data, ev.time, ev.seq, plugin, sessionId);
       } else if (ev.type === 'assistant/message') {
-        recordOne(wj, ev.data?.message, ev.time, ev.seq);
+        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId);
         if (ev.data?.usage) {
           const src = ev.data.message?.source ?? {};
           recordUsage(wj, ev.data.usage, src.provider, src.model, sessionId);
         }
       } else if (ev.type === 'tool/result') {
-        recordOne(wj, ev.data?.message, ev.time, ev.seq);
+        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId);
       } else if (ev.type === 'turn/end') {
         // ==========================================
         // M3 核心引擎：在一轮对话彻底结束后，进行水位检查
         // ==========================================
+        // v0.9.0-m5.6（复审 A-P1-1，P1）：账本自压缩提前到影子早退之前——影子会话也需要归并，
+        // 否则 _appendsSinceCompact 运行期无界增长（原来仅重启时构造期压缩兜底）。
+        try {
+          if (wj.ledger._appendsSinceCompact > (wj.ledger._compactionThreshold ?? 5000)) {
+            plugin.pushLog('log', `账本自压缩：${wj.ledger._appendsSinceCompact} 个事件归并为等价极简流`);
+            wj.ledger.compactNow();
+          }
+        } catch (e) {
+          // v0.7.6 P0(C1)：自压缩失败不得静默——砖化征兆必须可见
+          plugin.pushLog('warn', `账本自压缩失败（保留原账本，重启重试）：${e.message}`);
+        }
         if (plugin.shadowMode || !wj.estimator || typeof wj.estimator.estimate !== 'function') return;
 
         // M4.6：fingerprint 观察模式——账本活跃 vs 宿主表面重建对比（限流 10 分钟，只读不驱逐）。
@@ -1285,18 +1390,6 @@ export function apply(ctx, config = {}) {
           plugin.pushLog('warn', `指纹探针异常（30 分钟节流）：${e.message}`);
         }
         }
-        // M4.3：追加事件跨阈值 → 运行期摊销对数压缩（0000 卷即检查点，启动永不重压大账本）。
-        // 放在水位早退之前：少量消息的 turn/end 也要能触发归并。
-        try {
-          if (wj.ledger._appendsSinceCompact > (wj.ledger._compactionThreshold ?? 5000)) {
-            plugin.pushLog('log', `账本自压缩：${wj.ledger._appendsSinceCompact} 个事件归并为等价极简流`);
-            wj.ledger.compactNow();
-          }
-        } catch (e) {
-          // v0.7.6 P0(C1)：自压缩失败不得静默——砖化征兆必须可见
-          plugin.pushLog('warn', `账本自压缩失败（保留原账本，重启重试）：${e.message}`);
-        }
-
         // 注意：Estimator 没有 estRaw 方法（那是 estimate() 返回值的字段）；
         // 且宿主消息 id 是 UUID，字典序≠时间序（2026-11-14 实测），必须按 at 排出真实时间序。
         const activeMsgs = wj.ledger.getActiveMessages();
@@ -1325,6 +1418,17 @@ export function apply(ctx, config = {}) {
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
           : (est.window && est.window > 0 ? est.window : CONTEXT_WINDOW);
+        // v0.9.0-m5.9（模型自适应待办兑现）：切窗主动预警——窗口收缩 >25% 大声告知
+        // （README 已知局限：跨量级切窗首轮可能全量折叠，建议开新会话）。
+        // 来源守卫：只对比「宿主注册表解析值」——解析失败回退 128K 兜底不构成真实收缩（防误报）
+        try {
+          const windowSource = (typeof hostWindow === 'number' && hostWindow > 0) ? 'host' : 'fallback';
+          const prevWin = plugin._lastWindow?.get(sessionId);
+          if (prevWin?.source === 'host' && windowSource === 'host' && prevWin.window > 0 && window > 0 && window < prevWin.window * 0.75) {
+            plugin.pushLog('warn', `⚠️ 切窗预警：会话窗口从 ${prevWin.window} 收缩到 ${window}（${provider || '?'}/${model || '?'}）——跨量级切换建议开新会话（首轮可能全量折叠，见 README 已知局限）`);
+          }
+          (plugin._lastWindow ?? new Map()).set(sessionId, { window, source: windowSource });
+        } catch {}
         // 用 estFinal（k̂ 校准 + 5% 偏置）做水位，比 estRaw 更保守
         // P1-A：分母减去 output reserve，与 estimator.fits 语义对齐（否则折叠偏晚约 output×0.95）
         // 已知边界：est.output 与 window 不同源（output 静态来自 models.json/学习文件，window 动态解析自宿主注册表）——
@@ -1358,8 +1462,16 @@ export function apply(ctx, config = {}) {
         } catch {}
         let foldBridge = null; // 本轮折叠的宿主桥接 promise（供自动补桥排队）
 
-        if (classifyWaterMark(usageRatio) === 'emergency') { // v0.9.0-m5.3：≥95%（阈值单点化于 gate.mjs）
+        const wmAction = classifyWaterMark(usageRatio); // v0.9.0-m5.7（复审 A-P3）：单次计算，消除同 turn 双调用
+        if (wmAction === 'emergency') { // v0.9.0-m5.3：≥95%（阈值单点化于 gate.mjs）
           plugin.pushLog('warn', `🚨 水位达到 ${(usageRatio * 100).toFixed(1)}%（模型 ${provider || '?'}/${model || '?'}，窗口 ${window}）！正在强制执行后台保护性折叠...`);
+          try {
+            // v0.9.0-m5.6（复审 A-P2-3）：新鲜观测下 usageRatio 已被真实水位替换（emergency ⟹ 真实 ≥95%）；
+            // 观测陈旧时账面可能受 k̂ 虚高影响——不改变保守折叠方向（可恢复 > 溢出 400），但打标可观测。
+            const realChk = plugin._lastRealInput?.get(sessionId);
+            const realFresh = realChk && Date.now() - realChk.t < 30 * 60 * 1000 && Number.isFinite(realChk.input) && realChk.input > 0;
+            if (!realFresh) plugin.pushLog('log', '[水位] emergency 触发时无 30 分钟内真实观测（账面口径），按保守方向仍折叠');
+          } catch {}
           const toFold = byTime.slice(0, byTime.length - TAIL_RETENTION);
           try {
             // 关键：按显式 id 列表折叠。传 range 端点在 UUID id 下会按字典序
@@ -1377,6 +1489,8 @@ export function apply(ctx, config = {}) {
               sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
             });
             plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${n} 条消息。`);
+            plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
+            if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
             // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉
             const seqs = toFold.map((m) => m.seq).filter((s) => typeof s === 'number');
             if (seqs.length > 0) {
@@ -1386,7 +1500,7 @@ export function apply(ctx, config = {}) {
           } catch (err) {
             plugin.pushLog('error', `自动折叠失败: ${err.message}`);
           }
-        } else if (classifyWaterMark(usageRatio) === 'nudge') { // v0.9.0-m5.3：≥80%（阈值单点化于 gate.mjs）
+        } else if (wmAction === 'nudge') { // v0.9.0-m5.3：≥80%（阈值单点化于 gate.mjs）
           // M5.2：结构化 nudge 产出。80% 水位触发（Gate 的 growth 门留给 L2；
           // 方案 B 语义已定：lastFoldEstRaw 取折叠后 estRaw——折叠前基线会让 growth 变负数长哑火）
           const pool = byTime.slice(0, byTime.length - TAIL_RETENTION);
@@ -1400,19 +1514,15 @@ export function apply(ctx, config = {}) {
           const myTurn = (plugin._turnCounters?.get(sessionId) ?? 0) + 1;
           plugin._turnCounters?.set(sessionId, myTurn);
           const turnNo = ev.data?.turn ?? myTurn;
-          // v0.6.35 二次确认：Day-3 实测个别 turn/end 的观测>预测纠偏未生效
-          // （bb00f425 真实 26~32% 时仍产出 6 次）——产出前用最近真实观测复核，
-          // 双重保险；无新鲜观测时记诊断日志，定位失效路径。
-          let skipNudge = false;
+          // v0.9.0-m5.6（复审 A-P2-3 附带发现）：v0.6.35 的「二次确认」跳过分支是死代码——
+          // 它与本 turn/end 上方的真实水位覆盖共用同一个 30 分钟新鲜窗：观测新鲜时 usageRatio
+          // 已被 realRatio 替换（进入 nudge 分支 ⟹ realRatio≥0.80，跳过恒不触发）；观测陈旧时
+          // 本块自己的新鲜门也恒失败。保留「无新鲜观测」诊断日志（定位水位失效路径），删除死分支。
+          // emergency 侧同理不做「真实低即跳过」——误折叠可恢复（安全方向），真溢出是请求 400；
+          // 账面虚高由上方新鲜覆盖承担，观测陈旧时保守折叠但打诊断标（见 emergency 分支）。
           try {
             const realNow = plugin._lastRealInput?.get(sessionId);
-            if (realNow && Date.now() - realNow.t < 30 * 60 * 1000 && realNow.input > 0) {
-              const realRatioNow = realNow.input / usable;
-              if (realRatioNow < 0.80) {
-                skipNudge = true;
-                plugin.pushLog('log', `[nudge] 二次确认：真实水位 ${(realRatioNow * 100).toFixed(1)}% < 80%，跳过产出（账面 ${(usageRatio * 100).toFixed(1)}%）`);
-              }
-            } else {
+            if (!(realNow && Date.now() - realNow.t < 30 * 60 * 1000 && Number.isFinite(realNow.input) && realNow.input > 0)) {
               const lastT = plugin._lastDivergeLog?.get(sessionId + '|nn') ?? 0;
               if (Date.now() - lastT > 30 * 60 * 1000) {
                 (plugin._lastDivergeLog ?? new Map()).set(sessionId + '|nn', Date.now());
@@ -1436,7 +1546,7 @@ export function apply(ctx, config = {}) {
           } catch (e) {
             plugin.pushLog('warn', `[nudge] 构建失败：${e.message}`);
           }
-          if (!skipNudge && nudgeMsg) {
+          if (nudgeMsg) {
             // 风险 B 接线：上一轮 nudge 已送达但模型未消费（消费走 accept 清账）→ 记 reject 降频，防 nagging
             const old = plugin._pendingNudge.get(sessionId);
             if (old && old.injectedAt !== undefined && old.turn !== turnNo && old.candidateIds.length > 0) {
@@ -1448,7 +1558,7 @@ export function apply(ctx, config = {}) {
             }
             plugin._pendingNudge.set(sessionId, { message: nudgeMsg, turn: turnNo, candidateIds, candidates });
             plugin.pushLog('warn', `⚠️ 水位达到 ${(usageRatio * 100).toFixed(1)}%，nudge 已产出（turn ${turnNo}，${nudgeMsg.tok} tok），待下轮 pre-step 注入${span}。`);
-          } else if (!skipNudge) {
+          } else {
             // v0.7.7 E2-1：降频压制时清掉未消费的旧 pending——否则 pre-step 会把同一
             // stale 消息逐轮重注入（实测 9 轮 9 注入，「静默 3 轮」从未发生）。
             if (plugin._pendingNudge.has(sessionId)) {

@@ -2,9 +2,9 @@
 
 > 读书破万卷。上下文像卷轴一样一折一折收起来，需要时再展开。
 
-[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-197%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
+[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-261%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
 
-**万卷** 是一个为 LLM 宿主（如 DeepSeek Harness）设计的**上下文压缩内核**。纯原生 Node.js ESM（>= 20），零第三方依赖，以事件溯源（Event Sourcing）与「前缀纪律」为根基，解决长对话场景下的窗口爆炸与 KV 缓存失效问题。
+**万卷** 是一个为 LLM 宿主（如 DeepSeek Harness）设计的**上下文压缩内核**。纯原生 Node.js ESM（>= 20），运行时零第三方依赖（唯一例外：Config schema 复用宿主同款 `@deepseek-ai/schemastery`，仅声明用，v0.9.0-m5.4a），以事件溯源（Event Sourcing）与「前缀纪律」为根基，解决长对话场景下的窗口爆炸与 KV 缓存失效问题。
 
 **万卷是一套自运转系统**：折叠自动、桥接自动、补桥自动、校准自动、学习自动、恢复自动、突变吸收自动、崩溃自愈自动、多会话自动隔离、账本自动压缩、**nudge 自动送达**（80% 水位主动提醒模型压缩）——你正常聊天，它自己工作。
 
@@ -24,12 +24,12 @@ flowchart TB
 
 在长上下文场景中，最大的噩梦不是「截断」，而是「缓存全灭」。万卷直面宿主环境的泥泞：
 
-- **拒绝背锅（责任隔离）**：请求遥测带 `missKind` 归因框架（`overrideMissKind` 注入口已预留）；当前版本如实产出 `new / unattributed`，完整归因 M5 交付，不虚报命中率。
+- **拒绝背锅（责任隔离）**：请求遥测带 `missKind` 归因框架（`overrideMissKind` 注入口已预留）；v0.9.0-m5.7 起产出 `new / compress-repay`（预期内）与 `restart / switch-model / rewrite / ttl-suspect / abort / host-bootstrap / provider-miss / unattributed`（异常侧七类，月报新增环境桶），不虚报命中率。
 - **自我愈合（锚点吸收）**：宿主偷偷改了历史？万卷不在历史中重写，而是追加 `mut` 事件吸收突变，让账本真正收敛，告别死循环。
 - **绝对容错（断电保护）**：写到一半断电导致账本坏行？跳过坏行并大声告警；下次追加前自动隔离崩溃半行（补换行符），新事件绝不陪葬。状态文件（桥接状态/自学习窗口）原子写，多进程下不读半截。
 - **多会话隔离**：每个会话独立账本目录，A/B 窗口的折叠互不干涉；进程内单线程串行追加，跨进程依赖 profile 隔离。
 
-## 🏗 里程碑（M1 → M4.4）
+## 🏗 里程碑（M1 → M5，M5 进行中）
 
 | 阶段 | 内容 |
 |---|---|
@@ -38,10 +38,11 @@ flowchart TB
 | **M4 自愈** | 重启恢复 · `mut` 突变吸收 · 摊销对数压缩（启动重放有界）· 突变嗅探（TTL）· 崩溃遗留锁自愈（冷启动主动探针 + busy 反应式双通道）· `signal` 信号中止 · failed 桥接冷却（跨量级切窗口保护，v0.6.24） |
 | **M4.5+ 多会话与精度** | 多会话隔离（每会话独立账本目录，首会话收编旧账本升级无感）· `estimateTok` CJK 口径（字符串/ContentBlock 数组同源，中文不再低估 2-3 倍）· bundle 自带 `compaction-basic` 启用（纯 ASCII patch）· 启动环境探针 · 折叠节省估算 · 估算口径统一（`src/tokenizer.mjs` 单一来源，nudge 1.0 低估一并修复） |
 | **M5 智能提醒（进行中）** | M5.2 送达路径真机实证（`agent/pre-step` waterfall 注入，`source.kind` 必填——裸消息宿主崩溃已探明）· **NudgeManager 正式接线**（80% 水位产出 → pre-step 送达模型 → accept/reject 降频生命周期）· k̂ 冷启动保护（observed 钳制 + 双向偏差披露，v0.6.30） |
+| **M5.6 复审轮（2026-11-28）** | 第一轮 4-子智能体全量复审 + 修复：P0×3（新装根锁 ENOENT 只读瘫痪 · 测试可删生产数据目录 · full-audit 重写被审账本）· P1×8 · P2×15+ · 文档-实现偏差 13 组；台账见 `docs/复审台账.md` |
 
 ### M3 的两个关键修正
 
-- **`estimator.estRaw` 不是方法**：它是 `estimate()` 返回值的字段。水位 = `estFinal`（k̂ 校准 + 5% 偏置）÷ 窗口。k̂ 用真实 usage 做按模型 EMA 校准（5 个样本后收敛），入档可观测。
+- **`estimator.estRaw` 不是方法**：它是 `estimate()` 返回值的字段。水位 = `（estFinal + baseline）÷（窗口 − output reserve）`，其中 `estFinal = estRaw × k̂ × 1.05`，baseline 为结构性开销附加量（v0.7 交付）；30 分钟内有真实 usage 观测时以真实 input 为准（观测 > 预测）。k̂ 用真实 usage 做按模型 EMA 校准（α=0.2，半衰期约 3 样本、约 15 轮收敛；5 个样本后脱离先验），入档可观测。
 - **宿主消息 ID 是 UUID**：字典序 ≠ 时间序（实测不单调）。折叠一律走**显式 ids 列表**，绝不传 range 端点——`ledger.recordFold`、`compressor.compress`、`wj_compress` 工具三处齐备。
 
 ### M3.5 为什么桥接宿主 compaction，而不是自己改请求
@@ -73,7 +74,8 @@ flowchart TB
 | `wj_compress` | 折叠指定消息为摘要（`ids` 显式集合优先，`range` 二选一；内置 KEEP/DROP 哲学） |
 | `wj_reconcile` | 补桥：对宿主压缩未打通的历史块补发 `compactRegion`，消除「账本折了、真实上下文还在」的错位 |
 | `wj_decompress` | 恢复折叠块原文 |
-| `wj_search` | 在折叠块中检索 |
+| `wj_search` | 在折叠块中检索（子串/连续短语；块摘要+主题） |
+| `wj_unfold` | 纯账本记账修复：把折叠块消息恢复为活跃（不投递原文；误折叠纠正，v0.6.33） |
 | `wj_report` | 磁盘账本报告 + 最近日志环；可选 `logTail` 深读落盘日志（事故现场审计） |
 
 ## 🛠 架构亮点
@@ -87,8 +89,8 @@ flowchart TB
 - **桥接超时兜底**：宿主摘要挂死 180s（`bridgeTimeoutMs` 可调）转瞬态失败，不永久阻塞手动路径。
 - **自包含依赖**：bundle patch 自动启用宿主 `compaction-basic`（纯 ASCII patch 文件，防编码事故），安装即完整。
 - **启动环境探针**：压缩服务缺失时启动即大字报警，绝不静默待机。
-- **防弹测试**：245 个自动化测试用例（含大量失败注入），`node --test` 全绿。
-- **账本 append 无 fsync 的取舍（v0.7.7 明示）**：断电最多丢尾部事件；块原文（raw）带 fsync 永远完整；重启后由指纹探针从宿主表面重建。
+- **防弹测试**：261 个自动化测试用例（含大量失败注入），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
+- **账本 append 无 fsync 的取舍（v0.7.7 明示；v0.9.0-m5.9 权衡评估定案）**：断电最多丢尾部事件；块原文（raw）带 fsync 永远完整；重启后由指纹探针从宿主表面重建。评估（量级估算）：给每条 append 加 fsync ≈ 0.5-2ms/事件（10 万事件会话累积 50-200s 阻塞，不可接受），WAL 组提交可解但复杂度不成比例——现状四层各自匹配恢复语义（①账本 append 数据面：丢尾部→回溯重建兜底；②raw/meta/compact 原文面：已 fsync；③requests 遥测面：可丢；④wanjuan.log 审计面：可丢），维持现状。
 
 ## 🧩 已知未接线（预留模块）
 
@@ -96,23 +98,23 @@ flowchart TB
 
 | 模块 | 现状 | 计划 |
 |---|---|---|
-| `fingerprint` 类 | ❌ **v0.9.0-m5.3 类已删除**（M5.1 内联探针为维护版：readOk/drift 护栏 + 驱逐明细审计） | 采样对账算法在 git 历史 |收缩），其余保留观察 |
+| `fingerprint` 类 | ❌ **v0.9.0-m5.3 类已删除**（M5.1 内联探针为维护版：readOk/drift 护栏 + 驱逐明细审计） | 采样对账算法在 git 历史；其余保留观察 |
 | `gate` | ✅ **v0.9.0-m5.3 已拆分接线**（`classifyWaterMark` 纯函数，0.80/0.95 阈值单点化；旧增速门语义由 M5.2 降频生命周期取代） | L2 决策层如需增长门可基于此扩展 |
 | `nudge`（NudgeManager 类） | ✅ **v0.6.29 已接线**（M5.2 探针实证送达路径） | 80% 水位产出 → pre-step 注入模型 → `wj_compress` 命中即 accept / 未消费即 reject 降频；验收指标「主动压缩率 30%」观察中 |
 | `report.buildReport` | ✅ v0.6.19 已接线 | `wj_report` 现附完整月报段（命中率/责任归属/块统计；归因数值 M5 充实） |
 | `Observer` | ❌ **v0.9.0-m5.3 已删除**（薄壳被生产内联超越：k̂ 校准直连 estimator + baseline/degraded/持久化） | — |
-| **v0.7 模型自适应**（进行中） | 复审推演沉淀 + 模块审计 | ✅ **baseline 附加量模型已交付** · ✅ **M5.1 指纹精确驱逐已交付**（v0.7.4 判据升级：不在表面且宿主已推进到其后——覆盖最老收缩与中部空洞两种压缩形态，零误驱逐）· ✅ **启动回溯入账已交付**（挂载时从宿主表面反向重建历史，幂等；账本从此覆盖全会话）·（estFinal = estRaw × k̂ × 1.05 + baseline，结构性开销加法吸收，k̂ 回归纯估算误差）· 启动回溯入账（surface 反向重建历史）· 超窗口桥接降级 skip · 切窗主动预警 · 分批折叠（每批 ≤100K）· host-bootstrap 归因类别 · **工程卫生**：Math.min(...spread) 改 reduce（6 万条防栈溢出）· orphan-mut degrade · compress at=0 时间锚修正 · fsync 权衡评估 |
+| **v0.7 模型自适应**（进行中） | 复审推演沉淀 + 模块审计 | ✅ 已交付：baseline 附加量模型（estFinal = estRaw × k̂ × 1.05，baseline 在水位处加法吸收）· M5.1 指纹精确驱逐（不在表面且宿主已推进到其后，零误驱逐）· 启动回溯入账（surface 反向重建，幂等）· 超窗口桥接降级 skip · host-bootstrap 归因类别 · Math.min(...spread)→reduce 防栈溢出 · compress at=0 时间锚修正 · **orphan-mut degrade（v0.9.0-m5.9）** · **fsync 权衡评估定案（v0.9.0-m5.9，见「已知局限」）**。⏳ 待办：切窗主动预警 · 分批折叠（每批 ≤100K） |
 
-`classifyMiss` 归因分类当前只产出 `new / unattributed`（`overrideMissKind` 注入口已预留），完整归因 **M5 交付**。
+`classifyMiss` 归因分类 v0.9.0-m5.7 已扩展至九类：预期内 `new / compress-repay`；异常侧确定性信号 `restart / switch-model / rewrite` + 启发式 `ttl-suspect / abort` + 形态归因 `host-bootstrap / provider-miss / unattributed`（月报新增环境桶承接 restart/abort）。`seam` 探针依赖宿主 wire 层字节分歧检测，仍为宿主协同项（与 ADR-25 摘要模板注入口同清单）。
 
 ## ⚠️ 已知局限（如实披露）
 
-- **压缩流格式（v0.9.0）**：压缩流不再携带折叠消息元数据（fold/evict 的 `ids` 数组在重放时物化消息存根，等价承载 wj_unfold 计数/再折叠保护）。旧版本万卷读取新压缩流会静默缺失折叠消息记录——归档卷仍持全量历史、原文可达；跨版本混用请以最新版本为准。
+- **压缩流格式（v0.9.0 / v0.9.0-m5.8 更新）**：压缩流不再携带折叠消息元数据（fold/evict 的 `ids` 数组在重放时物化消息存根，等价承载 wj_unfold 计数/再折叠保护）。**m5.8 起 fold 事件可选携带 `stubs` 快照（tok/at/seq）**：新流重放的 fold 存根「三有」，月报 NaN、锚点扫描与指纹驱逐对存根失明等退化消除（**evict 存根仍三无**——设计裁决见 docs/fold快照设计草案.md「明确不做」）；旧版本万卷读新流（未知字段忽略）回退三无存根现状、静默缺失折叠消息记录——归档卷仍持全量历史、原文可达；跨版本混用请以最新版本为准。超 2 万条折叠不带快照（字节防膨胀保险丝，记 degraded: stub-snapshot-skipped）。
 
-- **消息入账 tok 为启发式估算**：字符串与 ContentBlock 数组同口径（CJK 1.2 / 其他 0.25，v0.6.22 起数组分支已对齐）——非精确 tokenizer，残余偏差由 k̂ 校准吸收；入账走 estimator 的口径统一计划于 **v0.7**。
+- **消息入账 tok 为启发式估算**：字符串与 ContentBlock 数组同口径（CJK 1.2 / 其他 0.25，v0.6.22 起数组分支已对齐）——非精确 tokenizer，残余偏差由 k̂ 校准吸收；口径已统一于 `src/tokenizer.mjs` 单一来源（M5.4 交付）。
 - **归因分类未完成**：`missKind` 当前只产出 `new / unattributed`，完整归因 M5 交付。
 - **宿主 compaction 异步契约**（上游问题，已报备）：宿主的自动摘要是异步的（可跨 turn 边界），而 loader 要求 compaction/start+end 关在同一个 turn 内——摘要失败或迟到时 end 落在 turn/end 之后，整本日志被判损坏，会话从侧栏消失（磁盘档还在）。万卷侧已修两刀：补偿前等待重扫（防双 end）+「no open turn」挂起重试（防终态停摆）；根治需宿主 loader 容忍跨 turn 的 compaction 对。
-- **k̂ 冷启动双向偏差**：万卷挂载时账本只见挂载后的新增消息，挂载前历史（system prompt / tools / 对话）账本看不到。v0.6.30 的 observed clip（[0.5, 5.0]）阻止 k̂ 飞百倍（k̂=118 → 5.0），但引入两个持续偏差：**早期低估**（estRaw 小时 estFinal 远低于真实 input，该折不折）、**中期虚高**（estRaw 涨到几十万后 k̂ 仍停在 5.0 未收敛——EMA 半衰期约 15 轮——estFinal 虚高约 5 倍，可能误触发折叠）；约 15 轮后收敛到 ~1.0 恢复准确。根治方案是 v0.7 的 baseline 附加量模型（`estFinal = estRaw × k̂ × 1.05 + baseline`）。可观测信号：`requests.jsonl` 的 `degraded: khat-observed-clipped`。
+- **k̂ 冷启动双向偏差**：万卷挂载时账本只见挂载后的新增消息，挂载前历史（system prompt / tools / 对话）账本看不到。v0.6.30 的 observed clip（[0.5, 5.0]）阻止 k̂ 飞百倍（k̂=118 → 5.0），但引入两个持续偏差：**早期低估**（estRaw 小时 estFinal 远低于真实 input，该折不折）、**中期虚高**（estRaw 涨到几十万后 k̂ 仍停在 5.0 未收敛——EMA α=0.2 半衰期约 3 样本、约 15 轮才收敛——estFinal 虚高约 5 倍，可能误触发折叠）；约 15 轮后收敛到 ~1.0 恢复准确。根治方案 baseline 附加量模型已交付（`estFinal = estRaw × k̂ × 1.05`，baseline 在水位处加法吸收）。可观测信号：`requests.jsonl` 的 `degraded: khat-observed-clipped`。
 - **跨量级切窗口**：从大窗口模型切到小窗口（如 1M → 256K）时，首轮会全量折叠账本；若宿主 compaction 因超窗口失败，账本保持折叠、宿主侧上下文需重启 DSH 或开新会话恢复（failed 桥接已有 30 分钟冷却，不会无限重试）。建议跨量级切换时主动开新会话。
 - **output reserve 与窗口不同源**：窗口动态解析自宿主注册表，output 来自 models.json/学习文件（未知模型兜底 8192）——大窗口下 reserve 偏保守（折叠偏早方向，安全）。
 
@@ -130,23 +132,23 @@ flowchart TB
 | `calib.json`（会话目录；首会话收编根目录时落数据根*） | baseline / lastRealInput（会话校准持久化） | 60s 节流落盘，极小 |
 | `owner.json` | 根目录收编归属（首会话 sid） | 一次写入，tmp+rename 原子 |
 | `dirmapping.json` | sessionId → 目录名映射（碰撞防护） | 每会话一条，极小 |
-| `wanjuan.lock` | 根锁（持有实例 pid/boot） | 插件运行期存在，进程退出释放 |
+| `wanjuan.lock` | 根锁（持有实例 pid/boot） | 插件运行期存在，进程退出释放。**勿手删**：运行期删除会打开双写窗口（F5a 决策：文档化不修） |
+| `wanjuan.log.jsonl` | 审计日志 | 256KB 轮转留尾 100 行 |
 
 \* 首会话被收编到根目录时，其 calib.json 落在数据根而非 sessions/<sid>/——owner 采纳路径的副作用，行为正确但排查时容易看漏（第三轮复审提示）。
-| `wanjuan.log.jsonl` | 审计日志 | 256KB 轮转留尾 100 行 |
 
 ## 🧭 快速开始（Quick Start）
 
 ```bash
 # 获取代码并自检
 git clone https://github.com/05shizuku/wanjuan.git
-cd wanjuan && npm test        # 预期 245 个用例全绿
+cd wanjuan && npm test        # 预期 261 个用例全绿
 
 # 挂进 DSH profile（junction/软链到 profile 的 node_modules）
 # Windows: mklink /J "<profile>\node_modules\wanjuan" "<本仓库>"
 ```
 
-1. **数据目录**：`dsh.bundle.patch.yml` 已自带 `dir: .wanjuan`，通常零配置
+1. **数据目录**：`dsh.bundle.patch.yml` 已自带 `dir: .wanjuan`，通常零配置。相对 dir 会自动锚定到「node_modules 里有 wanjuan 的 profile」（多 profile 时优先已有 `.wanjuan` 数据者；可用 `DSH_HOME` 指定宿主根；锚不上落影子兜底）——v0.9.0-m5.6 起数据目录创建先于根锁，**新装不再误入只读**
 2. **启用宿主压缩**：零操作——v0.6.18 起 bundle patch 自带 `compaction-basic` 启用；若你的环境仍缺失，才需在 patch 层手动加 `{ id: compaction-basic, disabled: false }`
 3. **验收**：正常聊天几轮后对模型说「调 wj_report」——看到请求遥测与日志环即接入成功；水位到线时会出现 `自动折叠完成` / `宿主原生压缩完成` 的成对日志
 4. **出问题时**：`wj_report { logTail: 100 }` 深读落盘日志，事故现场不用重启

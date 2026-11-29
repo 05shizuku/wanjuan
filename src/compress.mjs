@@ -26,6 +26,10 @@ export class Compressor {
     let foldIds;
     if (Array.isArray(ids)) {
       // M3 精确集合折叠：不依赖 id 字典序（宿主 UUID id 的时间序与字典序无关）
+      // v0.9.0-m5.6（复审 B-P2-10）：重复 id 显式报错——旧语义 Set 去重后计数不齐，误报「不在活跃消息中」
+      if (new Set(ids).size !== ids.length) {
+        throw new InvariantError('参数完备', 'ids 含重复元素，请去重后重试');
+      }
       const want = new Set(ids);
       toFold = activeMsgs.filter((m) => want.has(m.id));
       if (toFold.length !== ids.length || toFold.length === 0) {
@@ -57,6 +61,13 @@ export class Compressor {
     // v0.8.0 根锁批（复审④）：writeRaw 纳入 try——此前在 try 外，写失败走不进
     // catch 的 deleteRaw 清理（其内部 tmp+rename 决定了只残留 .tmp 被清扫兜住，
     // 但调用方应得到统一的有清理错误路径 + loud 上抛）。
+    // v0.9.0-m5.6（复审 B-P1-4）：「并发唯一」接线——已有未决 compress 时前置拦截（错误在
+    // 写文件前暴露，raw/meta 无需清理，外部 pending 不被触碰）；否则 set→fold 全程持
+    // pending，finally 必清，流程中断不再永久卡死后续折叠。
+    if (this.ledger.pendingCompress != null && this.ledger.pendingCompress !== blockId) {
+      throw new InvariantError('并发唯一', `已有未决 compress ${this.ledger.pendingCompress}`);
+    }
+    this.ledger.setPendingCompress(blockId);
     try {
       this.blocks.writeRaw(blockId, toFold);
       this.blocks.writeBlockMeta(blockId, {
@@ -66,16 +77,34 @@ export class Compressor {
         ...(seqSpan ? { seqSpan } : {}),
         ...(foldIds ? { ids: foldIds } : {}),
       });
+      // v0.9.0-m5.8（根修⑥，docs/fold快照设计草案.md）：fold 事件携带消息快照——
+      // 压缩流物化的 stub 获得 tok/at/seq，根治月报/不变式 NaN、锚点扫描与指纹驱逐
+      // 对 stub 失明、再折叠 raw 缺 at/tok 整类问题。旧版万卷读新流：未知字段忽略，
+      // 回退现状；保险丝：>2 万条折叠不带快照（字节防膨胀，行数才是重放成本主导）。
+      let stubs = null;
+      if (toFold.length <= 20_000) {
+        stubs = toFold.map((m) => ({
+          id: m.id,
+          ...(Number.isFinite(m.tok) && m.tok > 0 ? { tok: m.tok } : {}),
+          ...(Number.isFinite(m.at) && m.at > 0 ? { at: m.at } : {}),
+          ...(Number.isFinite(m.seq) ? { seq: m.seq } : {}),
+        }));
+      } else {
+        this.ledger.degrade('stub-snapshot-skipped'); // 复审 F5：公开入口（原私有 _degrade 可选链对 mock 静默）
+      }
       this.ledger.recordFold({
         block: blockId, range, srcTok, sumTok, tier, rawRef, atRange,
         ...(seqSpan ? { seqSpan } : {}),
         ...(foldIds ? { ids: foldIds } : {}),
+        ...(stubs ? { stubs } : {}),
       });
       return blockId;
     } catch (err) {
       this.blocks.deleteRaw(blockId);
       this.blocks.deleteBlockMeta(blockId);
       throw err;
+    } finally {
+      this.ledger.clearPendingCompress();
     }
   }
 }

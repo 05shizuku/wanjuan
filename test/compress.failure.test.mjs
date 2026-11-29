@@ -79,6 +79,21 @@ test('失败原子性：写账本失败时清理 raw', () => {
   } finally { cleanup(); }
 });
 
+// v0.9.0-m5.6（复审 B-P1-4）守护：pendingCompress 生命周期——失败后自动清账，后续折叠不被卡死
+test('pendingCompress 生命周期：失败后清账，后续折叠可用', () => {
+  const { ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', tok: 10 });
+    const b1 = compressor.compress({ range: ['m1', 'm1'], summary: 's1' });
+    assert.equal(ledger.pendingCompress, null, '成功折叠后 pending 应清空');
+    ledger.recordMsg({ id: 'm2', tok: 10 });
+    assert.throws(() => compressor.compress({ range: ['mX', 'm2'], summary: 's2' }));
+    assert.equal(ledger.pendingCompress, null, '失败路径后 pending 必须清账（旧死机制会永久卡死）');
+    const b2 = compressor.compress({ range: ['m2', 'm2'], summary: 's2' });
+    assert.equal(b2, 'b2', '失败后后续折叠正常可用');
+  } finally { cleanup(); }
+});
+
 // P1 修复守护：decompress(context) 后账本 unfold，块消失
 test('decompress(context)：成功后账本 unfold，块消失', () => {
   const { ledger, compressor, restorer, cleanup } = fresh();

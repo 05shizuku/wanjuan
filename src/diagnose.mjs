@@ -10,15 +10,40 @@ import { join } from 'node:path';
 const EXPECTED_MISS = new Set(['new', 'compress-repay']);
 // 责任方映射
 const HOST_MISS = new Set(['rewrite', 'host-compact', 'host-rewrite', 'host-bootstrap']);
-const UPSTREAM_MISS = new Set(['ttl', 'provider-miss', 'switch-model']);
-const WANJUAN_MISS = new Set(['seam', 'abort']);
+const UPSTREAM_MISS = new Set(['ttl', 'ttl-suspect', 'provider-miss', 'switch-model']);
+const WANJUAN_MISS = new Set(['seam']);
+const ENV_MISS = new Set(['restart', 'abort']); // v0.9.0-m5.7：环境类（进程重启/中止重发）单列，不冤枉任何一方
 
-export function classifyMiss({ usage, est, divergeAt = null, baseline = 0 }) {
+// v0.9.0-m5.7 归因扩展（DESIGN §3.6 六类兑现，设计稿 docs/M5归因分类设计草案.md）：
+// 确定性信号优先（restart/switch-model/rewrite/compress-repay），启发式居中（ttl/abort），
+// 形态归因垫底（host-bootstrap/provider-miss）。context 缺省时行为与 v0.9.0-m5.6 逐位一致。
+export function classifyMiss({ usage, est, divergeAt = null, baseline = 0, context = {} } = {}) {
   if (!usage) return 'unattributed';
   if (typeof usage.input_tokens !== 'number') return 'unattributed';
   if (typeof usage.cached !== 'number') return 'unattributed';
   const missTok = Math.max(0, usage.input_tokens - usage.cached);
   if (missTok === 0) return 'new';
+  // —— 确定性信号 ——
+  if (context.bootChanged) return 'restart'; // 进程重启（上一条遥测属旧 boot）
+  if (context.modelChanged) return 'switch-model'; // provider/model 与上一条不同
+  if (context.rewriteObserved) return 'rewrite'; // 本 turn 账本发生过 mut 突变吸收
+  const nowT = context.nowT ?? Date.now();
+  if (context.recentFoldAt && nowT - context.recentFoldAt < 120_000) return 'compress-repay'; // 折叠后首请求的一次性重付
+  // —— 启发式（中置信）——
+  const gap = context.prevT && nowT > context.prevT ? nowT - context.prevT : 0;
+  if (context.prevT && gap > (context.cacheTtlSuspectMs ?? 600_000)) {
+    // 长间隔 + 缓存占比腰斩才标 ttl（长间隔但缓存稳定 = 上游保住了，不算）
+    const curRatio = usage.cached / usage.input_tokens;
+    const prevRatio = context.prevInput > 0 ? context.prevCached / context.prevInput : -1;
+    if (prevRatio >= 0 && curRatio < prevRatio * 0.5) return 'ttl-suspect';
+  }
+  // abort：30s 内「重发」且 miss 巨大。三重守卫（v0.9.0-m5.8 复审 R2-P3-3）：
+  // ① gap>0 显式要求（时钟回拨时 nowT≤prevT → gap=0 不进）；② 输入相似性（重发的
+  // input 与上次同量级，hello→贴大文件的正常增长不误标）；③ miss > 上次 estFinal 一半。
+  if (context.prevT && gap > 0 && gap < 30_000 && context.prevEstFinal > 0 && context.prevInput > 0
+      && usage.input_tokens >= context.prevInput * 0.5 && usage.input_tokens <= context.prevInput * 3
+      && missTok > context.prevEstFinal * 0.5) return 'abort';
+  // —— 形态归因（原有路径，不变）——
   // v0.7.3：挂载前固定开销单列——账本消息可忽略（estRaw < baseline/10）且全量击穿，
   // miss 几乎全部来自 system/tools/挂载前历史（结构性），单列 host-bootstrap 归 host 桶
   if (usage.cached === 0 && !divergeAt && baseline > 0 && est && est.estRaw < baseline * 0.1) return 'host-bootstrap';
@@ -36,13 +61,13 @@ export class Diagnoser {
     this.path = join(dir, 'requests.jsonl');
   }
 
-  record({ n, t = Date.now(), provider, model, usage, est, khat, calibrating, degraded = [], divergeAt = null, overrideMissKind = null, baseline = 0 }) {
+  record({ n, t = Date.now(), provider, model, usage, est, khat, calibrating, degraded = [], divergeAt = null, overrideMissKind = null, baseline = 0, context = null, boot = null }) {
     if (this.readOnly) return null; // v0.8.0 根锁：只读实例不写共享遥测（requests.jsonl 为 append 型，双进程交错会撕裂半行）
     const input = usage?.input_tokens ?? 0;
     const cached = usage?.cached ?? 0;
     const missTok = Math.max(0, input - cached);
-    const missKind = overrideMissKind || classifyMiss({ usage, est, divergeAt, baseline });
-    
+    const missKind = overrideMissKind || classifyMiss({ usage, est, divergeAt, baseline, context: context ?? {} });
+
     const rec = {
       ...(n !== undefined ? { n } : {}), // v0.7.7 P2-17(D)：dsh 不传 n，落盘 undefined 键无意义
       t, provider, model,
@@ -56,6 +81,7 @@ export class Diagnoser {
       degraded: Array.isArray(degraded) ? [...degraded] : [],
       divergeAt,
       baseline,
+      ...(boot ? { boot } : {}), // v0.9.0-m5.7：boot 戳入档（restart 归因 + 跨进程追溯）
     };
     // v0.6.5：遥测非 durability 数据——超 5MB 轮转保留尾 2000 行，防止无限增长
     try {
@@ -87,34 +113,53 @@ export class Diagnoser {
 
   size() { return this.readAll().length; }
 
+  // v0.9.0-m5.7：尾部读取最近一条遥测（归因时序上下文）。全量读较重——调用方（dsh）
+  // 按会话缓存，仅在进程内首次需要时调用，勿放请求热路径。
+  lastRecord() {
+    if (!existsSync(this.path)) return null;
+    try {
+      const lines = readFileSync(this.path, 'utf8').trim().split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const o = JSON.parse(lines[i]);
+          if (o && typeof o === 'object') return o;
+        } catch { continue; }
+      }
+      return null;
+    } catch { return null; }
+  }
+
   summarize() {
     const rs = this.readAll();
     if (rs.length === 0) {
-      return { total: 0, hitRate: 0, coreHitRate: 0, expectedMissTok: 0, anomalyMissTok: 0, byOwner: { host: 0, upstream: 0, wanjuan: 0, unattributed: 0 } };
+      return { total: 0, hitRate: 0, coreHitRate: 0, expectedMissTok: 0, anomalyMissTok: 0, byOwner: { host: 0, upstream: 0, wanjuan: 0, environment: 0, unattributed: 0 } };
     }
 
     let input = 0, cached = 0;
     let expectedMissTok = 0, anomalyMissTok = 0;
-    let hostMissTok = 0, upstreamMissTok = 0;
-    const byOwner = { host: 0, upstream: 0, wanjuan: 0, unattributed: 0 };
+    let hostMissTok = 0, upstreamMissTok = 0, envMissTok = 0;
+    const byOwner = { host: 0, upstream: 0, wanjuan: 0, environment: 0, unattributed: 0 };
 
     for (const r of rs) {
       input += r.input; cached += r.cached;
       const isExpected = EXPECTED_MISS.has(r.missKind);
-      
+
       if (isExpected) {
         expectedMissTok += r.missTok;
       } else {
         anomalyMissTok += r.missTok;
         if (HOST_MISS.has(r.missKind)) { hostMissTok += r.missTok; byOwner.host += r.missTok; }
         else if (UPSTREAM_MISS.has(r.missKind)) { upstreamMissTok += r.missTok; byOwner.upstream += r.missTok; }
+        else if (ENV_MISS.has(r.missKind)) { envMissTok += r.missTok; byOwner.environment += r.missTok; }
         else if (WANJUAN_MISS.has(r.missKind)) { byOwner.wanjuan += r.missTok; }
         else { byOwner.unattributed += r.missTok; }
       }
     }
 
     const hitRate = input === 0 ? 0 : cached / input;
-    const coreInput = input - hostMissTok - upstreamMissTok;
+    // v0.9.0-m5.8 复审 R2-P3-2：环境击穿（restart/abort）同样剥离出核心分母——
+    // 它们不是万卷可改善的 miss，留在分母会系统性压低 coreHitRate
+    const coreInput = input - hostMissTok - upstreamMissTok - envMissTok;
     const coreHitRate = coreInput <= 0 ? hitRate : cached / coreInput;
 
     return {

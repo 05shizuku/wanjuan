@@ -7,7 +7,7 @@
 //   3. 半截锁文件先等再读；无法确认持有者死亡时宁可只读；
 //   4. 不做双槽指针（复审 pushback：renameSync+REPLACE_EXISTING 已是原子原语，
 //      双槽引入新状态机和新失败模式而非可靠性——CURRENT 单槽 + 损坏回退扫描留给代际批）。
-import { openSync, writeSync, closeSync, readFileSync, unlinkSync } from 'node:fs';
+import { openSync, writeSync, closeSync, readFileSync, unlinkSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const LOCK_NAME = 'wanjuan.lock';
@@ -35,6 +35,12 @@ export class LockManager {
 
   acquire() {
     if (!this.dir) { this.readOnly = true; this.reason = 'no-dir'; return this; }
+    // v0.9.0-m5.6（第一轮复审 A-P0-1，P0）：数据目录可能尚不存在（新装/新锚定根）——
+    // openSync('wx') 对缺失父目录抛 ENOENT，曾被误判为 lock-create-failed → 插件永久只读
+    // （真机实证：DSH Desktop 2026-11-28 12:40 起的实例静默只读瘫痪）。目录创建先于锁获取；
+    // 创建失败不在此处定生死，交给下方 openSync 的错误路径（真正无权限时仍 loud 只读）。
+    let dirReady = true;
+    try { mkdirSync(this.dir, { recursive: true }); } catch { dirReady = false; } // 失败不在此定生死（A-P0-1 语义），仅记供 reason 提示
     for (let attempt = 0; attempt <= this.readRetry; attempt++) {
       // 独占创建：存在即失败（EEXIST），无截断窗口
       let fd = null;
@@ -54,7 +60,9 @@ export class LockManager {
         if (fd !== null) { try { closeSync(fd); } catch {} }
         if (!e || e.code !== 'EEXIST') {
           this.readOnly = true;
-          this.reason = `lock-create-failed: ${e?.message ?? e}`;
+          // v0.9.0-m5.9（复审 R-P3-8）：目录创建失败时 reason 指向根因（父路径可能是文件/无权限）
+          const hint = dirReady ? '' : '（数据目录创建失败——父路径可能是文件或无权限）';
+          this.reason = `lock-create-failed: ${e?.message ?? e}${hint}`;
           this.onWarn(`[wanjuan] 根锁创建失败（${this.reason}）——进入只读`);
           return this;
         }

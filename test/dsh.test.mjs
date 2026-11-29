@@ -1,7 +1,7 @@
 // test/dsh.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply, WanjuanPlugin } from '../src/dsh.mjs';
@@ -540,7 +540,7 @@ test('v0.6.2 Nudge：80% 告警点名可折区间（seq 跨度 + 条数）', asy
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('v0.6.3：usage 入档带 est（estBy>0、归因不再 unattributed）', async () => {
+test('v0.6.3：usage 入档带 est（estBy>0、k̂ 入档、missKind 落词）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
@@ -560,8 +560,117 @@ test('v0.6.3：usage 入档带 est（estBy>0、归因不再 unattributed）', as
     assert.equal(recs.length, 1);
     assert.ok(recs[0].estBy > 0, 'estBy 应为估算值而非 0');
     assert.ok(recs[0].khat > 0, 'khat 应入档');
-    // M1 设计如此：classifyMiss 只产 new/unattributed（P2-5，完整归因属后续里程碑）
-    assert.ok(['new', 'unattributed'].includes(recs[0].missKind), 'missKind 应为合法词汇');
+    // v0.9.0-m5.6（复审 C-P3-18）：样本 cached=200 必然落 unattributed（cached>0 走不到
+    // provider-miss/host-bootstrap 分支）——旧标题「归因不再 unattributed」与断言矛盾，按实修正
+    assert.equal(recs[0].missKind, 'unattributed', 'cached>0 且 missTok≤阈值 → unattributed');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.7：归因接线全链路——换模型第二请求标 switch-model，boot 戳入档', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-m57-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    const mkMsg = (provider, model) => ({
+      type: 'assistant/message', sessionId: 's1', seq: 2, time: 1001,
+      data: {
+        message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider, model }, content: [] },
+        usage: { inputTokens: 500, cacheReadTokens: 200 },
+      },
+    });
+    eventHandlers['session/event'](mkMsg('deepseek', 'deepseek-chat'));
+    eventHandlers['session/event'](mkMsg('nvmine', 'glm-5.3-flash'));
+    const recs = ctx._wj.getOrCreate('s1').wj.diagnoser.readAll();
+    assert.equal(recs.length, 2);
+    assert.equal(recs[0].missKind, 'unattributed', '首请求无 prev → 不标切换');
+    assert.equal(typeof recs[0].boot, 'string', 'boot 戳入档');
+    assert.equal(recs[1].missKind, 'switch-model', '换模型第二请求 → switch-model（归因扩展接线生效）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.8：归因接线——mut 突变后下一请求标 rewrite（R2-P3-6 全链路钉）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-m58-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    const assistant = (id) => ({
+      type: 'assistant/message', sessionId: 's1', seq: 2, time: 1001,
+      data: {
+        message: { id, role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [] },
+        usage: { inputTokens: 500, cacheReadTokens: 200 },
+      },
+    });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 1, time: 1000, data: { id: 'u1', role: 'user', content: 'v1' } });
+    eventHandlers['session/event'](assistant('a1')); // 记录 #1：无 prev → unattributed
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 3, time: 1002, data: { id: 'u1', role: 'user', content: 'v2' } }); // 同 id 内容变 → mut 打点
+    eventHandlers['session/event'](assistant('a2')); // 记录 #2：rewriteObserved
+    const recs = ctx._wj.getOrCreate('s1').wj.diagnoser.readAll();
+    assert.equal(recs.length, 2);
+    assert.equal(recs[1].missKind, 'rewrite', 'mut 打点 → 下一请求 rewrite（mutObservedAt 接线生效）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.8：归因接线——wj_compress 后首请求标 compress-repay 且一次性消费（R2-P3-1/6）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-m58-'));
+  try {
+    const { ctx, eventHandlers, registered } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 1, time: 1000, data: { id: 'u1', role: 'user', content: 'hello world', tok: 5000 } });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 2, time: 1001, data: { id: 'u2', role: 'user', content: 'more', tok: 5000 } });
+    const compress = registered.find((t) => t.name === 'wj_compress');
+    await compress.handler({ ids: ['u1'], summary: '测试摘要' });
+    const assistant = (id, seq) => ({
+      type: 'assistant/message', sessionId: 's1', seq, time: 1002,
+      data: { message: { id, role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [] }, usage: { inputTokens: 500, cacheReadTokens: 200 } },
+    });
+    eventHandlers['session/event'](assistant('a1', 3));
+    const recs = ctx._wj.getOrCreate('s1').wj.diagnoser.readAll();
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].missKind, 'compress-repay', '折叠后首请求 → compress-repay（lastFoldAt 接线生效）');
+    eventHandlers['session/event'](assistant('a2', 4));
+    const recs2 = ctx._wj.getOrCreate('s1').wj.diagnoser.readAll();
+    assert.notEqual(recs2[1].missKind, 'compress-repay', '打点一次性消费：同窗第二请求不重标（R2-P3-1）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.9：切窗主动预警——窗口收缩 >25% 大声告知（模型自适应待办兑现）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-m59-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 200_000, at: Date.now() });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `m${i}`, tok: 10 } });
+    }
+    eventHandlers['session/event']({
+      type: 'assistant/message', sessionId: 's1', seq: 26, time: 26,
+      data: { message: { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [] }, usage: { inputTokens: 100, cacheReadTokens: 0 } },
+    });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 99, data: { turn: 1 } });
+    assert.equal(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), false, '前置：首turn建立基线不预警');
+    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 100_000, at: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 100, time: 100, data: { turn: 2 } });
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), '窗口 200K→100K（-50%）应预警');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.9.0-m5.9：wj_report 暴露实例状态（readOnly/根锁/原因——P0 静默只读教训闭环）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-m59-report-'));
+  try {
+    const { ctx, registered } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    const report = registered.find((t) => t.name === 'wj_report');
+    const out = await report.handler({ logTail: 0 });
+    const text = out?.content?.[0]?.text ?? String(out);
+    assert.ok(text.includes('readOnly=false'), '正常实例 readOnly=false 可见');
+    assert.ok(text.includes('根锁=已持有'), '根锁状态可见');
+    // P0-1 事故现场模拟：静默只读形态，一个 report 必须能发现
+    ctx._wj.readOnly = true;
+    ctx._wj._lock.reason = 'lock-create-failed: ENOENT（数据目录创建失败——父路径可能是文件或无权限）';
+    const out2 = await report.handler({});
+    const text2 = out2?.content?.[0]?.text ?? String(out2);
+    assert.ok(text2.includes('readOnly=true'), '只读实例 readOnly=true 可见');
+    assert.ok(text2.includes('父路径'), '只读原因可见（P0-1 事故一个 report 即可发现）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -956,8 +1065,11 @@ test('M4.5：启动环境探针——压缩服务缺失时大字报警', async (
 
 test('M4.5：bundle patch 纪律——纯 ASCII + 自带 compaction-basic 启用', async () => {
   const { readFileSync: rf } = await import('node:fs');
-  const y = rf('dsh.bundle.patch.yml', 'utf8');
-  assert.ok(!/[^ -]/.test(y), 'patch 文件必须纯 ASCII（防 PowerShell GBK 乱码）');
+  // 2026-11-28：不再依赖 cwd（重装后 cwd 不再是旧 Plugin 布局），从仓根定位 patch 文件
+  const { fileURLToPath } = await import('node:url');
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const y = rf(join(repoRoot, 'dsh.bundle.patch.yml'), 'utf8');
+  assert.ok(!/[^\x00-\x7F]/.test(y), 'patch 文件必须纯 ASCII（防 PowerShell GBK 乱码）');
   assert.ok(y.includes('id: compaction-basic'), '应自带 compaction-basic 启用');
   assert.ok(y.includes('disabled: false'), '应显式 disabled: false');
   assert.ok(y.includes('id: wanjuan-native'), '应挂载 wanjuan 本体');
@@ -1739,13 +1851,41 @@ test('v0.7.7 P2-2(D)：wj_compress 缺 ids/range → 明确报错而非裸 TypeE
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('v0.7.7 P2-4(D)：config.dir 缺失 → 影子模式而非每事件崩', async () => {
+test('v0.7.7 P2-4(D)：config.dir 缺失 + 无锚点 → 影子兜底（DSH_HOME 隔离，绝不触碰真实 profile）', async () => {
+  // v0.9.0-m5.6（复审 A-P0-2/A-P1-3，P0）：旧版 finally 会 rmSync「锚定解析出的目录」——
+  // 锚定成功时即真实 profile 数据目录（2026-11-28 曾实际删除 ~/.dsh/profiles/desktop/.wanjuan）。
+  // 测试红线：DSH_HOME 指向空临时目录强制走「无锚 → 影子兜底」路径，且只删自建目录。
+  const fakeHome = mkdtempSync(join(tmpdir(), 'wj-d7-home-')); // 无 profiles/ → 锚定必失败
+  const prevHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = fakeHome;
   const { ctx } = freshCtx(join(tmpdir(), 'wj-d7-nodir'));
   try {
     apply(ctx, {});
-    assert.equal(ctx._wj.config.shadowMode, true, '应进入影子模式');
+    assert.equal(ctx._wj.config.shadowMode, true, '锚不上 → 影子兜底');
     assert.ok(String(ctx._wj.config.dir).length > 0, '应有兜底目录');
-  } finally { try { rmSync(ctx._wj.config.dir, { recursive: true, force: true }); } catch {} }
+    assert.ok(ctx._wj.config.dir.includes('wanjuan-shadow-'), '兜底目录按进程唯一（不复用固定共享路径，复审 A-P2-1）');
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
+    try { rmSync(ctx._wj.config.dir, { recursive: true, force: true }); } catch {}
+    try { rmSync(fakeHome, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('v0.9.0-m5.6：config.dir 缺失 + 存在可锚 profile → 锚定而非影子（数据连续性优先）', async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'wj-d7-home2-'));
+  const profile = join(fakeHome, 'profiles', 'p1');
+  mkdirSync(join(profile, 'node_modules', 'wanjuan'), { recursive: true });
+  const prevHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = fakeHome;
+  const { ctx } = freshCtx(join(tmpdir(), 'wj-d7-anchor'));
+  try {
+    apply(ctx, {});
+    assert.ok(!ctx._wj.config.shadowMode, '锚定成功不进影子');
+    assert.ok(String(ctx._wj.config.dir).startsWith(profile), 'dir 锚定到 profile 根');
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
+    try { rmSync(fakeHome, { recursive: true, force: true }); } catch {}
+  }
 });
 
 test('v0.7.7 E1-1：seq 缺失的遗留账本在 nudge 带不崩（reduce 空数组守卫）', async () => {
@@ -2326,7 +2466,7 @@ test('v0.9.0-m5.2：混合格式幂等 + 双压缩幂等 + 部分/未知 id 物�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('v0.9.0-m5.2：stub-unfolded 再折叠——锚点回退 seqSpan、新块锚为 null（已接受退化，复审 a）', async () => {
+test('v0.9.0-m5.8：stub-unfolded 再折叠——快照让消息级锚点复活（m5.2 退化消除）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-m52a-'));
   try {
     const { ctx } = freshCtx(dir);
@@ -2334,20 +2474,22 @@ test('v0.9.0-m5.2：stub-unfolded 再折叠——锚点回退 seqSpan、新块�
     const wj = ctx._wj.getOrCreate('s1').wj;
     for (let i = 1; i <= 3; i++) wj.ledger.recordMsg({ id: 'm' + i, at: i, tok: 5, content: 'x' + i, seq: 100 + i });
     const b1 = wj.compressor.compress({ ids: ['m1', 'm2'], summary: 's1', sumTok: 3, seqSpan: [101, 102] });
-    wj.ledger.compactNow(); // 折叠消息元数据消失，仅剩 stub（fold ids 物化）
-    wj.ledger.recordUnfold({ block: b1, why: 'context' }); // stub 变 active（无 seq/at/tok）
-    // 再折叠：手动带 seqSpan（与自动折叠路径同款）——锚回退的正路
+    wj.ledger.compactNow(); // 折叠消息元数据消失，仅剩 stub（fold ids + 快照物化）
+    wj.ledger.recordUnfold({ block: b1, why: 'context' });
+    // v0.9.0-m5.8：stub 从快照带回 seq → 消息级锚点扫描复活（旧为三无、恒空）
+    assert.equal(wj.ledger.messages.get('m1').ev.seq, 101, '前置：快照回填 seq');
     const b2 = wj.compressor.compress({ ids: ['m1', 'm2'], summary: 's2', sumTok: 3, seqSpan: [101, 102] });
     wj.ledger.compactNow();
-    assert.deepEqual(ctx._wj.blockSeqAnchors(wj, wj.ledger.getBlock(b2)), [101, 102], 'seqSpan 锚回退正常（消息级扫描对 stub 恒空）');
-    // 无 seqSpan 且成员是 stub-unfolded（无 seq）→ null = 已接受退化（宿主桥接跳过，raw/账本完整）
-    wj.ledger.recordUnfold({ block: b2, why: 'context' }); // m1/m2 stub → active（无 seq）
+    assert.deepEqual(ctx._wj.blockSeqAnchors(wj, wj.ledger.getBlock(b2)), [101, 102], '消息级扫描命中（快照 seq）');
+    // 无 seqSpan 也能从快照拿到锚——旧退化（null → 宿主桥接跳过）的核心痛点消除
+    wj.ledger.recordUnfold({ block: b2, why: 'context' });
     const b3 = wj.compressor.compress({ ids: ['m1'], summary: 's3', sumTok: 3 }); // 未传 seqSpan
-    assert.equal(ctx._wj.blockSeqAnchors(wj, wj.ledger.getBlock(b3)), null, 'stub-unfolded 成员 + 无 seqSpan → null（退化可见、非崩溃）');
+    assert.deepEqual(ctx._wj.blockSeqAnchors(wj, wj.ledger.getBlock(b3)), [101, 101], '快照 seq 兜住消息级锚（旧为 null 退化）');
+    // 旧格式（无快照）stub 仍三无 → 退化路径对旧账本保留（由 fold-snapshot 旧格式用例担保）
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('v0.9.0-m5.2：stub-unfolded 活跃消息（无 seq）永不被指纹驱逐（复审 b，观察项滞留为安全方向）', async () => {
+test('v0.9.0-m5.8：stub-unfolded 带快照 seq → 指纹驱逐可对齐（m5.2 观察滞留消除）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-m52b-'));
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
@@ -2356,13 +2498,14 @@ test('v0.9.0-m5.2：stub-unfolded 活跃消息（无 seq）永不被指纹驱逐
     for (let i = 1; i <= 2; i++) wj.ledger.recordMsg({ id: 'm' + i, at: i, tok: 5, content: 'x' + i, seq: i });
     const b1 = wj.compressor.compress({ ids: ['m1', 'm2'], summary: 's', sumTok: 3, seqSpan: [1, 2] });
     wj.ledger.compactNow();
-    wj.ledger.recordUnfold({ block: b1, why: 'context' }); // stub → active（无 seq）
-    assert.equal(wj.ledger.messages.get('m1').seq, undefined, '前置：stub-unfolded 无 seq');
-    // 表面显示宿主已推进（m1/m2 不在表面、有更大 seq 节点）——无 seq 消息不得驱逐
+    wj.ledger.recordUnfold({ block: b1, why: 'context' }); // stub → active（快照带回 seq）
+    assert.equal(wj.ledger.messages.get('m1').ev.seq, 1, '前置：快照回填 seq（旧为 undefined）');
+    // 表面显示宿主已推进（m1/m2 不在表面、有更大 seq 节点）——带 seq 消息可被驱逐对齐
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 9, time: 9, data: { turn: 1 },
       surface: { nodes: [5] }, eventAt: () => ({ type: 'user/message', seq: 5, data: { id: 'other' } }) });
-    assert.equal(wj.ledger.messages.get('m1').status, 'active', '无 seq 消息保留观察（永不误驱逐）');
-    assert.equal(wj.ledger.messages.get('m2').status, 'active', '同上');
+    assert.equal(wj.ledger.messages.get('m1').status, 'evicted', '带 seq 消息被指纹驱逐对齐（宿主确实压缩过它们）');
+    assert.equal(wj.ledger.messages.get('m2').status, 'evicted', '同上');
+    // 旧格式（无快照）stub 仍无 seq → 驱逐过滤器未变，走观察滞留安全路径（fold-snapshot 旧格式用例担保）
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -1,21 +1,32 @@
-﻿import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 
-const f = 'E:\\DSH NEXT\\.dsh\\profiles\\desktop\\.wanjuan\\sessions\\session-9b8147b5-263d-48f3-85e9-526a369f4b1c\\requests.jsonl';
+// v0.9.0-m5.6（复审 C-P1-3）：路径参数化（原先硬编码作者机器绝对路径，任何其他环境不可用）；
+// 逐行跳坏行（对齐 diagnose.readAll 语义）；t/khat 缺失不再崩。
+const f = process.argv[2];
+if (!f || !existsSync(f)) {
+  console.error('用法: node tools/check-est.mjs <requests.jsonl 路径>');
+  process.exit(1);
+}
 const lines = readFileSync(f, 'utf8').split('\n').filter(Boolean);
-console.log('总记录数:', lines.length);
+const rows = [];
+for (const line of lines) {
+  try { rows.push(JSON.parse(line)); } catch {}
+}
+console.log('总记录数:', rows.length, `(跳过坏行 ${lines.length - rows.length})`);
+if (rows.length === 0) process.exit(0);
 
-const fmt = (i, r) => `[${i}] t=${new Date(r.t).toISOString()} input=${r.input} estBy=${r.estBy} khat=${r.khat}`;
+const fmt = (i, r) => `[${i}] t=${Number.isFinite(r.t) ? new Date(r.t).toISOString() : '?'} input=${r.input} estBy=${r.estBy} khat=${Number.isFinite(Number(r.khat)) ? Number(r.khat) : '?'}`;
 
 console.log('--- 前 5 条 ---');
-lines.slice(0, 5).forEach((l, i) => console.log(fmt(i, JSON.parse(l))));
+rows.slice(0, 5).forEach((r, i) => console.log(fmt(i, r)));
 
 console.log('--- 后 5 条 ---');
-const n = lines.length;
-lines.slice(-5).forEach((l, i) => console.log(fmt(n - 5 + i, JSON.parse(l))));
+const n = rows.length;
+rows.slice(-5).forEach((r, i) => console.log(fmt(n - 5 + i, r)));
 
 // 中间抽样：每 10% 一条
 console.log('--- 中间抽样（每 ~10%）---');
-const step = Math.max(1, Math.floor(lines.length / 10));
-for (let i = 0; i < lines.length; i += step) {
-  console.log(fmt(i, JSON.parse(lines[i])));
+const step = Math.max(1, Math.floor(rows.length / 10));
+for (let i = 0; i < rows.length; i += step) {
+  console.log(fmt(i, rows[i]));
 }

@@ -36,15 +36,24 @@ export class BlocksManager {
     renameSync(tmp, path);
   }
 
-  readRaw(blockId) {
-    const path = this._rawPath(blockId);
+  // v0.9.0-m5.6（复审 C-P2-6）：支持 rawRef——非默认命名的历史块按账本 rawRef 读取，
+  // 不再拼接默认名读错文件；坏行报错带行号（loud 语义不变，仅定位更准）。
+  readRaw(blockId, rawRef) {
+    const path = rawRef ? join(this.dir, rawRef) : this._rawPath(blockId);
     if (!existsSync(path)) {
       throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${path}），请运行 reconcile`);
     }
     const text = readFileSync(path, 'utf8');
     const out = [];
-    for (const line of text.split('\n')) {
-      if (line.trim()) out.push(JSON.parse(line));
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      try {
+        out.push(JSON.parse(line));
+      } catch (e) {
+        throw new BlockError('RAW_CORRUPT_LINE', `块 ${blockId} 的原文第 ${i + 1} 行不可解析：${line.slice(0, 80)}`);
+      }
     }
     return out;
   }

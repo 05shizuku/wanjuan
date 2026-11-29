@@ -1,6 +1,16 @@
 # 万卷（wanjuan）设计文档 v0.2.1
 
-> **状态注记（2026-11-15，v0.6.15）**：本文是设计意图稿，实现覆盖约六成——事件溯源账本、折叠/恢复、估算、M3.5 宿主接管与 M4 自愈已落地并有测试；L2 决策层（gate/nudge）、L0 遥测（Observer/fingerprint）、月报（buildReport）为预留未接线模块，详见 README「已知未接线」。
+> **实现状态横幅（2026-11-28，v0.9.0-m5.6 第一轮全量复审后加注）**：
+> 本文是**设计意图稿**，与实现存在已知漂移。阅读前请对照 README「已知未接线」与 `docs/复审台账.md`。重点更正：
+> ① §10「宿主 compaction-basic 必须关」已被 M3.5 桥接方案**反转**——现行方案启用宿主 compaction-basic 并桥接 `compactRegion`（dsh.bundle.patch.yml:27）；
+> ② ADR-22 lockfile 协议已被 v0.8.0 根锁方案取代（现实现 `src/lock.mjs`：根目录 wanjuan.lock、wx 独占创建 + pid 判活 + exit 清理，无心跳/无 stale 抢锁）；
+> ③ ADR-9 的「preset-standard inject 整列表替换」未采用——现行 patch 用 insert+override、不动 preset；
+> ④ §3.1 snapshot.json/canonical（v0.8.5 显式删除）、§3.3 side-lane、§3.5 session-config 双入口、§14bis 安装流程（schema.json/cfg 事件/locale/purge）均未实现；
+> ⑤ M4「分层晋升」账本 API 就绪（recordPromote）但生产未接线；ADR-13 nudgeReserve/fits 未进生产水位路径；
+> ⑥ ADR-4 隐式拒绝（忙碌排除/0.5 权）被 M5.2 的「未消费即 reject 降频」生命周期取代。
+> 各 ADR 的现行状态以实现为准。
+
+> **状态注记（2026-11-15，v0.6.15）**：本文是设计意图稿，实现覆盖约六成——事件溯源账本、折叠/恢复、估算、M3.5 宿主接管与 M4 自愈已落地并有测试；L2 决策层（gate/nudge）、L0 遥测（Observer/fingerprint）、月报（buildReport）为预留未接线模块，详见 README「已知未接线」。（2026-11-28 加注：此注记本身已过时——gate/nudge/report 已接线，Observer/fingerprint 已删除，见上方横幅。）
 
 **Amikar设计的一个上下文压缩管理器。**
 日期：2026-11-13 · 状态：设计稿 v0.2.1 · 目标宿主：DeepSeek Harness（DSH desktop/next）
