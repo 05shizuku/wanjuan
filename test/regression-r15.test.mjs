@@ -243,8 +243,13 @@ test('R15-P3-3：readRaw rawRef 越界防护——目录外引用一律拒绝，
     bm.writeRaw('b1', [{ id: 'm1', content: 'x' }]);
     assert.deepEqual(bm.readRaw('b1'), [{ id: 'm1', content: 'x' }], '默认路径不受影响');
     assert.deepEqual(bm.readRaw('b9', 'block.b1.raw.jsonl'), [{ id: 'm1', content: 'x' }], '目录内自定义 rawRef 允许（R13-P2-2 语义）');
-    assert.throws(() => bm.readRaw('b1', '../outside.jsonl'), /rawRef 越界/, '.. 越界拒绝');
-    assert.throws(() => bm.readRaw('b1', '..\\..\\evil.jsonl'), /rawRef 越界/, 'Windows 形态越界拒绝');
+    assert.throws(() => bm.readRaw('b1', '../outside.jsonl'), /rawRef 越界/, '.. 越界拒绝（正斜杠两平台都是分隔符）');
+    if (process.platform === 'win32') {
+      assert.throws(() => bm.readRaw('b1', '..\\..\\evil.jsonl'), /rawRef 越界/, 'Windows 形态越界拒绝');
+    } else {
+      // POSIX：反斜杠是合法文件名字符，路径解析不越界——守卫正确放行，文件不存在则 RAW_MISSING（语义正确而非漏洞）
+      assert.throws(() => bm.readRaw('b1', '..\\..\\evil.jsonl'), /原文缺失/, 'POSIX：反斜杠按普通文件名处理');
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
