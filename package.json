@@ -28,6 +28,7 @@
     "tools/",
     "README.md",
     "DESIGN.md",
+    "CHANGELOG.md",
     "dsh.bundle.patch.yml"
   ],
   "scripts": {

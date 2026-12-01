@@ -7,9 +7,12 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        # Windows 入矩阵：万卷的真实生产环境是 Windows（DSH Desktop），
+        # 锁语义/路径/崩溃半行形态都有平台特异性——CI 只跑 Ubuntu 会漏测主战场
+        os: [ubuntu-latest, windows-latest]
         node-version: [20, 22]
     steps:
       - uses: actions/checkout@v4

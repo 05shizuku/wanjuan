@@ -28,11 +28,11 @@ export const Config = z.object({
   dir: z.string().default('.wanjuan').description('数据目录（相对 profile 根；改动会迁移会话归属，建议保持默认）'),
   shadowMode: z.boolean().default(false).description('影子模式：只记账不折叠（写类工具与桥接全部停用）'),
   logToFile: z.boolean().default(true).description('日志落盘审计（wanjuan.log.jsonl 256KB 轮转）；false 仅内存日志环'), // v0.9.0-m5.6（复审 A-P2-5/L1-11）：消费键补入声明面
-  windowTtlMs: z.natural().description('窗口缓存 TTL ms（默认 1800000=30 分钟；宿主配置突变嗅探周期）'), // v0.9.0-m5.6：同上
-  compactionThreshold: z.natural().description('账本事件自压缩阈值（默认 5000）'),
-  bridgeTimeoutMs: z.number().description('桥接超时基线 ms（默认 180000；大 span 按 srcTok 动态放大）'),
-  bridgeTimeoutPerTokMs: z.number().description('每 srcTok 追加的超时 ms（默认 1 ≈ 保守 1000 tok/s 吞吐）'),
-  bridgeTimeoutMaxMs: z.number().description('动态超时上限 ms（默认 900000 = 15 分钟）'),
+  windowTtlMs: z.natural().default(1_800_000).description('窗口缓存 TTL ms（默认 1800000=30 分钟；宿主配置突变嗅探周期）'), // v0.9.0-m5.6：同上
+  compactionThreshold: z.natural().default(5000).description('账本事件自压缩阈值（默认 5000）'),
+  bridgeTimeoutMs: z.number().default(180_000).description('桥接超时基线 ms（默认 180000；大 span 按 srcTok 动态放大）'),
+  bridgeTimeoutPerTokMs: z.number().default(1).description('每 srcTok 追加的超时 ms（默认 1 ≈ 保守 1000 tok/s 吞吐）'),
+  bridgeTimeoutMaxMs: z.number().default(900_000).description('动态超时上限 ms（默认 900000 = 15 分钟）'),
 }); // v0.7.7 P2-12(D)：裁剪全程未使用的 connection/tokenMeter/webServer（缩小访问面）
 
 let _seq = 0;
