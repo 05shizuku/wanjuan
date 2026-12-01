@@ -70,7 +70,11 @@ export class NudgeManager {
     return candidates;
   }
 
-  _key(range) { return `${range[0]}-${range[1]}`; }
+  // R15-P2-5（第 15 轮复审）：key 只按起点——碎块候选（尾部保留窗滑动切出来的最后一段）
+  // 的终点每轮都在变，旧 key `start-end` 让降频状态永远查不到新 key，3-strike 降频对碎块
+  // 永不生效（真机「一轮 57 个候选」的病灶之一），旧 key 还在 rangeStates 里无限累积。
+  // 起点只在前方内容被折叠时才前移——那正是该重置降频状态的时机，语义自洽。
+  _key(range) { return String(range[0]); }
 
   recordReject(range, turn) {
     const k = this._key(range);
@@ -106,7 +110,19 @@ export class NudgeManager {
   buildNudgeMessage(candidates, currentTurn) {
     const validCandidates = candidates.filter(c => this.shouldNudge(c.range, currentTurn));
     if (validCandidates.length === 0) return null;
-    const text = this.philosophy.buildNudge({ candidates: validCandidates });
+    // R15-P2-6：渲染上限——真机一轮 57 个候选全量渲染出 ~9KB 提醒消息（UUID 行 + 全量
+    // KEEP/DROP 指南），恰好注入在水位 ≥80% 上下文最紧张的时刻。只展示前 8 个（足够
+    // 指引模型折最老消息），其余汇总一行；pending.candidates 仍存全量（accept 清账用）。
+    const MAX_SHOWN = 8;
+    const shown = validCandidates.slice(0, MAX_SHOWN);
+    const restCount = validCandidates.length - shown.length;
+    const restTok = restCount > 0
+      ? validCandidates.slice(MAX_SHOWN).reduce((s, c) => s + (c.srcTok || 0), 0)
+      : 0;
+    const text = this.philosophy.buildNudge({
+      candidates: shown,
+      truncated: restCount > 0 ? { count: restCount, srcTok: restTok } : null,
+    });
     return {
       id: `wj-nudge-${currentTurn}`,
       cls: 'sys',

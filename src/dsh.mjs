@@ -38,6 +38,11 @@ export const Config = z.object({
 let _seq = 0;
 const _boot = Date.now().toString(36); // v0.7.7 P2-3(D)：合成 id 带启动戳——重启后不再与历史账本碰撞
 function nextMsgId() { return `m${_boot}-${++_seq}`; }
+// R15-P1-1：wj_decompress 交付预算——raw 上限 16MB 全量注入会炸掉正被抢救的上下文本身。
+// 预算截断 + 显式披露 + file 模式逃生口（「交付内容必须完整」裁决的对象是坏行静默丢失，
+// 不是有预算的显式截断；截断永远是 loud 的）
+const WJ_DECOMPRESS_TOK_BUDGET = 24_000;
+const WJ_DECOMPRESS_MAX_MSGS = 500;
 
 export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
   if (!usage) return null;
@@ -87,7 +92,13 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null) {
   wj.ledger.recordMsg({
     id,
     // v0.9.0-m5.8 复审 R2-P3-5：字符串数字 tok 无损归一（"123"→123），非数值才回退估算
-    tok: Number.isFinite(Number(message.tok)) && Number(message.tok) >= 0 ? Number(message.tok) : estimateTok(message.content),
+    // R15-P3-1：null/undefined/空串不得走 Number() 归零（Number(null)=0 曾把宿主形态漂移
+    // 的 tok:null 记成 0 tok——水位系统性低估）；显式剔除后回退 estimateTok
+    tok: (() => {
+      const t = message.tok;
+      const n = (t === undefined || t === null || t === '') ? NaN : Number(t);
+      return Number.isFinite(n) && n >= 0 ? n : estimateTok(message.content);
+    })(),
     content: message.content,
     role: message.role,
     at: at ?? message.at ?? 0,
@@ -121,6 +132,7 @@ this._lastDiagRecord = new Map(); // v0.9.0-m5.7：会话最近一条遥测缓�
 this._lastFoldAt = new Map(); // v0.9.0-m5.7：会话最近一次账本折叠时刻（compress-repay 归因窗口）
 this._mutObservedAt = new Map(); // v0.9.0-m5.7：会话最近一次 mut 突变吸收时刻（rewrite 归因信号）
 this._lastWindow = new Map(); // v0.9.0-m5.9：会话最近解析窗口（切窗主动预警基线）
+this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例——旧写法 (x ?? new Map()).set() 落进一次性临时对象，README 承诺的 60s 节流从未生效（每次请求都落盘）
   }
 
   pushLog(level, msg) {
@@ -328,17 +340,18 @@ this._lastWindow = new Map(); // v0.9.0-m5.9：会话最近解析窗口（切窗
     try {
       // v0.7.5 P2-1：用入口快照 sid（await 期间实时指针可能切换）
       const pending = this._pendingNudge.get(sid);
-      if (pending && newBlock && pending.candidateIds.length > 0) {
+      if (pending && newBlock && (pending.candidates?.length ?? 0) > 0) {
         // v0.7.6 P2(C2)：用折叠后账本的真实 id 集——range 折叠时 args.ids 为空，旧判定恒 miss。
         const foldedIds = new Set();
         for (const m of wj.ledger.messages.values()) {
           if (m.status === 'folded' && m.blockId === newBlock.id) foldedIds.add(m.ev.id);
         }
-        const hit = pending.candidateIds.some((id) => foldedIds.has(id));
-        if (hit) {
-          // v0.7.7 P0-1(D)：逐候选清账——并集 key 清不掉单候选的 reject 状态
-          wj.nudge.recordAcceptCandidates(pending.candidates ?? []);
-          this.pushLog('log', `[nudge] 接受：折叠覆盖候选（${pending.candidates?.length ?? 0} 个），rangeStates 已按候选清账`);
+        // R15-P2-3：只清命中的候选——旧语义 any-hit 清全部候选，模型只折了一个候选时，
+        // 其余候选的 3-strike reject 状态被旁路洗白（降频生命周期漏气，越折越爱提）
+        const hitCandidates = pending.candidates.filter((c) => foldedIds.has(c.range?.[0]) || foldedIds.has(c.range?.[1]));
+        if (hitCandidates.length > 0) {
+          wj.nudge.recordAcceptCandidates(hitCandidates);
+          this.pushLog('log', `[nudge] 接受：折叠覆盖 ${hitCandidates.length}/${pending.candidates.length} 个候选，已按命中候选清账`);
         }
       }
       this._pendingNudge.delete(sid);
@@ -546,10 +559,24 @@ function buildTools(plugin) {
         // v0.8.2（方案③）：档案免责声明——decompress 取回的是万卷自己存的副本，
         // 宿主表面被折的那段模型看到的仍是摘要；防止把档案调阅当当前记忆。
         if (Array.isArray(res)) {
+          // R15-P1-1：预算闸门——按 token 预算截断（头部优先，原文按 seq 升序），
+          // 截断必须显式披露并指路 file 模式；绝无静默丢内容
+          let shown = [];
+          let usedTok = 0;
+          for (const m of res) {
+            if (shown.length >= WJ_DECOMPRESS_MAX_MSGS) break;
+            const t = estimateTok(m?.content);
+            if (shown.length > 0 && usedTok + t > WJ_DECOMPRESS_TOK_BUDGET) break;
+            shown.push(m);
+            usedTok += t;
+          }
+          const skipped = res.length - shown.length;
           return {
-            说明: '以下原文来自万卷档案（wj_decompress 档案调阅），是一次性取回，不在当前上下文中；宿主侧该段仍是折叠摘要。如需引用请注明来源是档案。',
-            恢复条数: res.length,
-            原文: res,
+            说明: '以下原文来自万卷档案（wj_decompress 档案调阅），是一次性取回，不在当前上下文中；宿主侧该段仍是折叠摘要。如需引用请注明来源是档案。'
+              + (skipped > 0 ? ` ⚠️ 预算截断：仅返回前 ${shown.length} 条（约 ${usedTok} tok，预算 ${WJ_DECOMPRESS_TOK_BUDGET}），另有 ${skipped} 条未返回——需要完整原文请用 wj_decompress(mode:"file") 取文件路径后按需读取。` : ''),
+            恢复条数: shown.length,
+            ...(skipped > 0 ? { 未返回条数: skipped, 截断: true } : {}),
+            原文: shown,
           };
         }
         return res; // file 模式返回路径字符串；父块幂等提示字符串
@@ -789,12 +816,25 @@ export function apply(ctx, config = {}) {
         }
       }
     } catch {}
+    // k̂ 校准接线：observe.mjs 里的 observeUsage 此前无人喂真实 usage，
+    // k̂ 永远停在先验 1.0，字符估算的膨胀无法收敛（真机实测水位虚高到 544%）。
+    // 用「账本活跃消息的 estRaw vs 真实 input」喂 EMA；账本不含 system prompt，
+    // 这部分开销会被 k̂ 一并吸收——对水位预测反而更准。
+    // R15-P2-4：前移到遥测落盘【之前】——observeUsage 产生的降级标记（如
+    // khat-observed-clipped，README 点名的冷启动信号）必须落进本条记录；旧顺序
+    // 落在下一条（错位一条），且标记永不清理会粘住后续所有记录（月报虚高、
+    // 「当前是否仍冷启动」失去判别力）。消费侧 clearDegraded 见 diagnoser.record 之后。
+    try {
+      if (est && u.input > 0) {
+        wj.estimator.observeUsage({ provider, model, usageInputTokens: u.input, estRaw: est.estRaw, baseline });
+      }
+    } catch {}
     plugin._lastUsageRecord?.set(sessionId, { provider, model, t: Date.now() }); // v0.7.7 P1-8(D)：内存缓存
     // v0.7.9 P1-2：会话校准状态节流落盘（60s）——baseline/lastRealInput 重启回灌
     try {
       const nowTs = Date.now();
       if (sessionId && !plugin.readOnly && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
-        (plugin._calibSavedAt ?? new Map()).set(sessionId, nowTs);
+        plugin._calibSavedAt.set(sessionId, nowTs); // R15-P2-1：写真实实例状态（原 ?? new Map() 写入即弃）
         const sdir = plugin.getOrCreate(sessionId)?.sid;
         if (sdir) {
           const ct = join(sdir, 'calib.json.tmp');
@@ -848,15 +888,9 @@ export function apply(ctx, config = {}) {
     } catch (e) {
       plugin.pushLog('warn', `diagnoser.record fail: ${e.message}`);
     }
-    // k̂ 校准接线：observe.mjs 里的 observeUsage 此前无人喂真实 usage，
-    // k̂ 永远停在先验 1.0，字符估算的膨胀无法收敛（真机实测水位虚高到 544%）。
-    // 用「账本活跃消息的 estRaw vs 真实 input」喂 EMA；账本不含 system prompt，
-    // 这部分开销会被 k̂ 一并吸收——对水位预测反而更准。
-    try {
-      if (est && u.input > 0) {
-        wj.estimator.observeUsage({ provider, model, usageInputTokens: u.input, estRaw: est.estRaw, baseline });
-      }
-    } catch {}
+    // R15-P2-4：降级标记消费后即清——本条记录已带走的标记不得粘进后续记录；
+    // estimate() 的标记（bad-tok/unknown-cls 等）每次调用会按现状重生成，清了不丢信息
+    try { wj.estimator.clearDegraded(); } catch {}
     // v0.6.31：记录最近真实 input——它是水位的正确分子（天然含 system/tools/挂载前历史），
     // turn/end 水位判定时优先于 k̂ 预测值使用
     if (sessionId && u.input > 0) {
@@ -1339,13 +1373,17 @@ export function apply(ctx, config = {}) {
         // v0.9.0-m5.6（复审 A-P1-1，P1）：账本自压缩提前到影子早退之前——影子会话也需要归并，
         // 否则 _appendsSinceCompact 运行期无界增长（原来仅重启时构造期压缩兜底）。
         try {
-          if (wj.ledger._appendsSinceCompact > (wj.ledger._compactionThreshold ?? 5000)) {
+          // R15-P3-2：失败退避 5 分钟——持续性失败（如文件被占用）旧语义每个 turn/end
+          // 都全量重写一次账本；退避只延后重试，不改变「重启重试」的兜底语义
+          if (wj.ledger._appendsSinceCompact > (wj.ledger._compactionThreshold ?? 5000)
+            && Date.now() - (wj.ledger._lastCompactFailAt ?? 0) > 5 * 60 * 1000) {
             plugin.pushLog('log', `账本自压缩：${wj.ledger._appendsSinceCompact} 个事件归并为等价极简流`);
             wj.ledger.compactNow();
           }
         } catch (e) {
+          wj.ledger._lastCompactFailAt = Date.now(); // R15-P3-2：退避起点
           // v0.7.6 P0(C1)：自压缩失败不得静默——砖化征兆必须可见
-          plugin.pushLog('warn', `账本自压缩失败（保留原账本，重启重试）：${e.message}`);
+          plugin.pushLog('warn', `账本自压缩失败（保留原账本，重启重试；5 分钟内暂停重试）：${e.message}`);
         }
         if (plugin.shadowMode || !wj.estimator || typeof wj.estimator.estimate !== 'function') return;
 
@@ -1428,6 +1466,7 @@ export function apply(ctx, config = {}) {
         }
 
         const est = wj.estimator.estimate({ messages: byTime }, { provider, model });
+        try { wj.estimator.clearDegraded(); } catch {} // R15-P2-4：水位路径的 estimate 标记不消费不落档，就地清掉（下次调用按现状重生成，清了不丢信息）
         // M3.6：窗口三级取值——宿主注册表（动态预热缓存）→ models.json → 128K 兜底
         const wEntry = _windowCache.get(`${provider}/${model ?? ''}`);
         const hostWindow = wEntry && Number.isFinite(wEntry.w) ? wEntry.w : undefined;
@@ -1519,39 +1558,62 @@ export function apply(ctx, config = {}) {
             }
             if (curBatch.length > 0) batches.push(curBatch);
             const n = toFold.length;
+            // R15-P2-4b：最小收益门——批 srcTok 低于摘要成本（宿主 checkpoint 摘要 ~1.2K 起）的
+            // 6 倍时折了白折（净收益为负，宿主净收益检查④同款语义），跳过并 loud；全部批次
+            // 低于门限时说明尾部 20 条已占满窗口，强折无解，兜底提示开新会话。
+            const FOLD_MIN_BATCH_TOK = 8000;
+            const failedBatches = [];
+            let lowGainBatches = 0, lowGainTok = 0;
             for (const [bi, batch] of batches.entries()) {
-              const summary = batches.length > 1
-                ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。` // R9-P3-5：批 2+ 非最老，去掉「最老」歧义
-                : `【万卷引擎自动折叠】水位已达 ${(usageRatio * 100).toFixed(1)}%，最老的 ${n} 条消息已折叠为本摘要；如需原文可用 wj_decompress 恢复。`;
-              // v0.6.12：折叠前算好宿主 seq 跨度，随 fold 事件入账（审计可追溯）
-              const bSeqs = batch.map((m) => m.seq).filter((x) => typeof x === 'number');
-              const bSpan = bSeqs.length ? [bSeqs.reduce((a, b) => (a < b ? a : b)), bSeqs.reduce((a, b) => (a > b ? a : b))] : undefined; // reduce 防栈溢出
-              const blockId = wj.compressor.compress({
-                ids: batch.map((m) => m.id),
-                seqSpan: bSpan,
-                summary,
-                // 摘要自身的 token 成本（此前漏传，块元数据 sumTok 恒为 0）
-                sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
-              });
-              plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${batch.length} 条消息${batches.length > 1 ? `（批 ${bi + 1}/${batches.length}）` : ''}。`);
-              plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
-              if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
-              // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）
-              const seqs = batch.map((m) => m.seq).filter((s) => typeof s === 'number');
-              if (seqs.length > 0) {
-                // v0.9.0-m5.10（分批竞态实测修复 + R9-P3-2）：装填后立即标 pending（防冷启动补桥在
-                // 「批 1 已 pending、批 2 未发起」窗口重复桥接，探针实证 b2 双桥）；无 seq 批不标
-                //（无锚永不被桥接，留 pending 只会永恒悬挂）
-                markBridge(sessionId, blockId, 'pending');
-                const lo = seqs.reduce((a, b) => (a < b ? a : b)), hi = seqs.reduce((a, b) => (a > b ? a : b)); // reduce 防栈溢出
-                // 桥接串行链：thunk 延迟调用（前一批 settle 后才发起下一批）——
-                // 直接调用会同步并发多个 compactRegion，撞宿主压缩锁
-                foldSeq = foldSeq.then(() => {
-                  const br = tryHostCompaction(a0, lo, hi, blockId, sessionId);
-                  return br ?? Promise.resolve();
+              // R15-P2-2：批间隔离——单批失败只记账不中断后续批次；旧写法一颗毒丸（如单条
+              // 工具结果超 raw 上限抛 RAW_TOO_LARGE）卡死整轮紧急折叠，后面批次永远折不掉
+              try {
+                const batchTok = batch.reduce((s, m) => s + (m.tok || 0), 0);
+                if (batchTok < FOLD_MIN_BATCH_TOK) {
+                  lowGainBatches += 1; lowGainTok += batchTok;
+                  plugin.pushLog('log', `批 ${bi + 1}/${batches.length} 收益不足（${batchTok} tok < ${FOLD_MIN_BATCH_TOK}，摘要成本 ~1.2K+）——跳过强折`);
+                  continue;
+                }
+                const summary = batches.length > 1
+                  ? `【万卷引擎自动折叠 ${bi + 1}/${batches.length}】水位已达 ${(usageRatio * 100).toFixed(1)}%，本批折叠 ${batch.length} 条消息；如需原文可用 wj_decompress 恢复。` // R9-P3-5：批 2+ 非最老，去掉「最老」歧义
+                  : `【万卷引擎自动折叠】水位已达 ${(usageRatio * 100).toFixed(1)}%，最老的 ${n} 条消息已折叠为本摘要；如需原文可用 wj_decompress 恢复。`;
+                // v0.6.12：折叠前算好宿主 seq 跨度，随 fold 事件入账（审计可追溯）
+                const bSeqs = batch.map((m) => m.seq).filter((x) => typeof x === 'number');
+                const bSpan = bSeqs.length ? [bSeqs.reduce((a, b) => (a < b ? a : b)), bSeqs.reduce((a, b) => (a > b ? a : b))] : undefined; // reduce 防栈溢出
+                const blockId = wj.compressor.compress({
+                  ids: batch.map((m) => m.id),
+                  seqSpan: bSpan,
+                  summary,
+                  // 摘要自身的 token 成本（此前漏传，块元数据 sumTok 恒为 0）
+                  sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
                 });
+                plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${batch.length} 条消息${batches.length > 1 ? `（批 ${bi + 1}/${batches.length}）` : ''}。`);
+                plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
+                if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
+                // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）
+                const seqs = batch.map((m) => m.seq).filter((s) => typeof s === 'number');
+                if (seqs.length > 0) {
+                  // v0.9.0-m5.10（分批竞态实测修复 + R9-P3-2）：装填后立即标 pending（防冷启动补桥在
+                  // 「批 1 已 pending、批 2 未发起」窗口重复桥接，探针实证 b2 双桥）；无 seq 批不标
+                  //（无锚永不被桥接，留 pending 只会永恒悬挂）
+                  markBridge(sessionId, blockId, 'pending');
+                  const lo = seqs.reduce((a, b) => (a < b ? a : b)), hi = seqs.reduce((a, b) => (a > b ? a : b)); // reduce 防栈溢出
+                  // 桥接串行链：thunk 延迟调用（前一批 settle 后才发起下一批）——
+                  // 直接调用会同步并发多个 compactRegion，撞宿主压缩锁
+                  foldSeq = foldSeq.then(() => {
+                    const br = tryHostCompaction(a0, lo, hi, blockId, sessionId);
+                    return br ?? Promise.resolve();
+                  });
+                }
+              } catch (err) {
+                failedBatches.push(bi + 1);
+                plugin.pushLog('warn', `自动折叠批 ${bi + 1}/${batches.length} 失败（跳过继续）：${err.message}`);
               }
             }
+            if (lowGainBatches > 0 && lowGainBatches === batches.length) {
+              plugin.pushLog('warn', `🚨 强折跳过：${batches.length} 批全部收益不足（共 ${lowGainTok} tok）——可折区间太小，尾部 20 条已占满可用窗口；建议开新会话（宿主原生压缩兜底）`);
+            }
+            if (failedBatches.length > 0) plugin.pushLog('error', `自动折叠部分失败（${failedBatches.length}/${batches.length} 批）：批 ${failedBatches.join('、')}；其余批次已正常折叠`);
             if (batches.length > 1) plugin.pushLog('log', `自动折叠汇总：${n} 条消息 → ${batches.length} 块（每批 srcTok ≤ 100K）。`);
           } catch (err) {
             plugin.pushLog('error', `自动折叠失败: ${err.message}`);
@@ -1640,11 +1702,17 @@ export function apply(ctx, config = {}) {
     ctx.on('agent/pre-step', (plugin._preStepHandler = async (payload, next) => {
       const decision = await next();
       try {
-        // 风险 A 自愈：agent.id 与事件 sessionId 的字符串格式不赌——多 key 逐个命中，
-        // _currentSessionId 兜底保证「事件后必命中」（pre-step 前必有本会话事件）
-        const keyCandidates = [...new Set([payload?.agent?.id, payload?.sessionId, plugin._currentSessionId, 'default'].filter(Boolean))];
-        const hitKey = keyCandidates.find((k) => plugin._pendingNudge.has(k));
-        const sessionId = hitKey ?? keyCandidates[0];
+        // 风险 A 自愈（R15-P2-3b 修订）：payload 带会话身份（agent.id/sessionId）时只查显式
+        // key——_currentSessionId 兜底只在 payload 完全无身份时启用。旧写法 A 的 pre-step
+        // 在 A 无 pending 时会捡到 _currentSessionId（=最近有事件的 B）的 pending，把 B 的
+        // 压缩建议注进 A 的对话、B 自己反而收不到（m5.15 提示语「候选可能属于其他会话」
+        // 正是此症状）。无身份 payload 的兜底语义保留（v0.7.7 原行为：测试直调等场景）。
+        const explicitKeys = [...new Set([payload?.agent?.id, payload?.sessionId].filter(Boolean))];
+        const hitKey = explicitKeys.find((k) => plugin._pendingNudge.has(k))
+          ?? (explicitKeys.length === 0
+            ? [plugin._currentSessionId, 'default'].filter(Boolean).find((k) => plugin._pendingNudge.has(k))
+            : undefined);
+        const sessionId = hitKey ?? explicitKeys[0] ?? plugin._currentSessionId;
         const pending = hitKey ? plugin._pendingNudge.get(hitKey) : undefined;
         if (pending) {
           const turnNo = payload?.turn ?? pending.turn;

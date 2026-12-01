@@ -75,8 +75,13 @@ export class Compressor {
     // v0.9.0-m5.6（复审 B-P1-4）：「并发唯一」接线——已有未决 compress 时前置拦截（错误在
     // 写文件前暴露，raw/meta 无需清理，外部 pending 不被触碰）；否则 set→fold 全程持
     // pending，finally 必清，流程中断不再永久卡死后续折叠。
-    if (this.ledger.pendingCompress != null && this.ledger.pendingCompress !== blockId) {
-      throw new InvariantError('并发唯一', `已有未决 compress ${this.ledger.pendingCompress}`);
+    // v0.9.0-m5.17（外部复审①）：只比「有没有 pending」，不比「是不是同一个块」——
+    // blockId 由 getMaxBlockId()（扫盘）推导，catch 删块文件/崩溃回滚后 max 会回落，
+    // 新生成的块号可能与遗留 pending 撞号，!== 比较会绕过守卫形成双写窗口。
+    // pending 非空一律 loud（本函数 finally 保证自身清账，非空必是真实未完成态）。
+    // 注：ledger.recordFold 的同款 !== 是所有者协议（放行 compress 自己的 fold），保持不动。
+    if (this.ledger.pendingCompress != null) {
+      throw new InvariantError('并发唯一', `已有未决 compress ${this.ledger.pendingCompress}——上一次压缩未完成`);
     }
     this.ledger.setPendingCompress(blockId);
     try {
@@ -111,8 +116,16 @@ export class Compressor {
       });
       return blockId;
     } catch (err) {
-      this.blocks.deleteRaw(blockId);
-      this.blocks.deleteBlockMeta(blockId);
+      // v0.9.0-m5.17（外部复审②）：仅当 fold 未入账时才删文件——recordFold 半途失败
+      //（校验抛错发生在 append 前）删文件是正确清理；fold 已入账（blocks.has）则保留
+      // 文件（fold 指向的块必须可达——断电保护不因清理而自伤），半途态降级登记，
+      // 残留由孤儿对账兜底。
+      if (!this.ledger.blocks.has(blockId)) {
+        this.blocks.deleteRaw(blockId);
+        this.blocks.deleteBlockMeta(blockId);
+      } else {
+        this.ledger.degrade('compress-fold-kept');
+      }
       throw err;
     } finally {
       this.ledger.clearPendingCompress();

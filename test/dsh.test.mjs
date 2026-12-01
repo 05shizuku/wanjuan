@@ -1454,7 +1454,9 @@ test('M5.2：accept 链路——注入后 wj_compress 命中候选 → recordAcc
     const out = await ctx._wj._toolCompress({ ids: ['u01'], summary: '接受 nudge 的折叠' });
     assert.ok(out.includes('✅'), '折叠应成功');
     assert.equal(ctx._wj._pendingNudge.has('s1'), false, 'accept 应清 pending（修订后 accept 不再是死代码）');
-    assert.equal(ctx._wj.getOrCreate('s1').wj.nudge.rangeStates.size, 0, 'recordAccept 应清 rangeStates');
+    // R15-P2-3：只清命中的候选——折叠 u01 只覆盖候选 [u01]，其余候选的
+    // reject 状态保留（旧 any-hit 清全部会把降频状态旁路洗白）
+    assert.equal(ctx._wj.getOrCreate('s1').wj.nudge.rangeStates.size, 4, 'R15-P2-3：命中候选清账，未命中的 4 个候选 reject 状态保留');
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('[nudge] 接受')), '应记 accept 日志');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -2033,7 +2035,14 @@ test('v0.7.7 P2-4(D)：config.dir 缺失 + 无锚点 → 影子兜底（DSH_HOME
     assert.ok(ctx._wj.config.dir.includes('wanjuan-shadow-'), '兜底目录按进程唯一（不复用固定共享路径，复审 A-P2-1）');
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
-    try { rmSync(ctx._wj.config.dir, { recursive: true, force: true }); } catch {}
+    // R15-P2-8：结构守卫——只删系统临时目录下的解析结果。锚定逻辑一旦回归泄漏到真实
+    // profile，这里 loud 失败而不是静默删数据（2026-11-28 P0 事故「finally 删锚定目录」
+    // 的结构性防线：安全不再依赖「影子兜底必然成立」的假设）
+    const resolvedDir = String(ctx._wj?.config?.dir ?? '');
+    if (!resolvedDir.toLowerCase().startsWith(tmpdir().toLowerCase())) {
+      throw new Error(`测试红线：config.dir 解析泄漏到临时目录之外（${resolvedDir}），拒绝删除`);
+    }
+    try { rmSync(resolvedDir, { recursive: true, force: true }); } catch {}
     try { rmSync(fakeHome, { recursive: true, force: true }); } catch {}
   }
 });

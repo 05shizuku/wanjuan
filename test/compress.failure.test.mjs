@@ -120,6 +120,56 @@ test('失败原子性：写账本失败时清理 raw', () => {
   } finally { cleanup(); }
 });
 
+// ===== v0.9.0-m5.17（外部复审）=====
+
+test('同号 pending 也拦截：撞号不再绕过守卫（外部复审①回归钉）', () => {
+  const { dir, ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', tok: 10 });
+    // 模拟「catch 删块文件后 max 回落 → 新块号与遗留 pending 撞号」——
+    // 旧代码 pending==='b1' 且新 blockId==='b1'，!== 为 false 绕过守卫
+    ledger.setPendingCompress('b1');
+    assert.throws(
+      () => compressor.compress({ range: ['m1', 'm1'], summary: 's1' }),
+      (e) => e.invariant === '并发唯一' && /b1/.test(e.message),
+      '存在性守卫：pending 非空一律 loud，同号也不例外'
+    );
+    assert.equal(existsSync(join(dir, 'block.b1.raw.jsonl')), false, '写文件前拦截，无残留');
+  } finally { cleanup(); }
+});
+
+test('recordFold 半途失败·append 前：删文件（外部复审②形态 A）', () => {
+  const { dir, ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', tok: 10, content: 'a' });
+    const orig = ledger.recordFold.bind(ledger);
+    ledger.recordFold = () => { throw new Error('校验炸了（append 前）'); };
+    assert.throws(() => compressor.compress({ ids: ['m1'], summary: 's' }), /校验炸了/);
+    assert.equal(existsSync(join(dir, 'block.b1.raw.jsonl')), false, 'fold 未入账 → raw 删除');
+    assert.equal(existsSync(join(dir, 'block.b1.json')), false, 'meta 删除');
+    assert.equal(ledger.pendingCompress, null, 'finally 清账');
+    assert.equal(ledger.blocks.size, 0, '账本无半途块');
+    ledger.recordFold = orig;
+  } finally { cleanup(); }
+});
+
+test('recordFold 半途失败·append 后：保文件不伤 fold 可达性（外部复审②形态 B）', () => {
+  const { dir, ledger, compressor, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', tok: 10, content: 'a' });
+    const orig = ledger.recordFold.bind(ledger);
+    ledger.recordFold = (ev) => { orig(ev); throw new Error('append 后炸了'); };
+    assert.throws(() => compressor.compress({ ids: ['m1'], summary: 's' }), /append 后炸了/);
+    // fold 已入账 → 保留文件（fold 指向的块必须可达），降级登记
+    assert.equal(existsSync(join(dir, 'block.b1.raw.jsonl')), true, 'raw 保留（fold 可达）');
+    assert.equal(existsSync(join(dir, 'block.b1.json')), true, 'meta 保留');
+    assert.ok(ledger.getDegraded().some((d) => String(d).includes('compress-fold-kept')), '降级登记');
+    assert.equal(ledger.pendingCompress, null, 'finally 清账');
+    assert.equal(ledger.blocks.has('b1'), true, 'fold 在账（一致态，非悬挂）');
+    ledger.recordFold = orig;
+  } finally { cleanup(); }
+});
+
 // v0.9.0-m5.6（复审 B-P1-4）守护：pendingCompress 生命周期——失败后自动清账，后续折叠不被卡死
 test('pendingCompress 生命周期：失败后清账，后续折叠可用', () => {
   const { ledger, compressor, cleanup } = fresh();

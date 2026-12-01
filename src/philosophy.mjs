@@ -39,7 +39,7 @@ export class Philosophy {
     return PHILOSOPHY_KEEP_DROP;
   }
 
-  buildNudge({ candidates }) {
+  buildNudge({ candidates, truncated = null }) {
     const lines = [];
     lines.push(`[万卷 压缩建议 - ${this.version}]`);
     lines.push('');
@@ -54,6 +54,10 @@ export class Philosophy {
       candidates.forEach((c) => {
         lines.push(`- 区间 ${c.range[0]} ~ ${c.range[1]}：${c.msgCount} 条消息，约 ${c.srcTok} tokens。主题：${c.topics || '未标注'}`);
       });
+      // R15-P2-6：渲染上限的截断披露（NudgeManager 传 truncated 时）
+      if (truncated) {
+        lines.push(`- ……另有 ${truncated.count} 个候选区间（约 ${truncated.srcTok} tokens）未列出——折叠最老区间即可顺带覆盖。`);
+      }
     }
 
     lines.push('');

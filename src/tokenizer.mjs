@@ -17,8 +17,10 @@ function extractText(blocks) {
   let out = '';
   for (const b of blocks) {
     if (!b || typeof b !== 'object') continue;
+    // R15-P3-4：text 与 thinking 并存的块两者都要计——旧 else-if 链让带 text 字段的
+    // reasoning 块整体漏算 thinking（偏晚折叠的危险方向）；两者是不同内容各占各的 token
     if (typeof b.text === 'string') out += b.text;
-    else if (typeof b.thinking === 'string') out += b.thinking;
+    if (typeof b.thinking === 'string') out += b.thinking;
     else if (b.type === 'tool-call') out += (b.name ?? '') + (typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? '')); // v0.7.6 P2(C1)：object arguments 原拼接成 "[object Object]" 漏算
     else if (typeof b.content === 'string') out += b.content; // v0.7.6 P2(C1)：string 型 content——巨大工具载荷按 1 tok 入账的漏洞
     else if (Array.isArray(b.content)) out += extractText(b.content);

@@ -7,7 +7,7 @@
 //   3. 半截锁文件先等再读；无法确认持有者死亡时宁可只读；
 //   4. 不做双槽指针（复审 pushback：renameSync+REPLACE_EXISTING 已是原子原语，
 //      双槽引入新状态机和新失败模式而非可靠性——CURRENT 单槽 + 损坏回退扫描留给代际批）。
-import { openSync, writeSync, closeSync, readFileSync, unlinkSync, mkdirSync } from 'node:fs';
+import { openSync, writeSync, closeSync, readFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const LOCK_NAME = 'wanjuan.lock';
@@ -44,8 +44,10 @@ export class LockManager {
     for (let attempt = 0; attempt <= this.readRetry; attempt++) {
       // 独占创建：存在即失败（EEXIST），无截断窗口
       let fd = null;
+      let created = false; // R15-P2-7：本进程已创建锁文件的标志（写失败时自清理用）
       try {
         fd = openSync(this.path, 'wx');
+        created = true;
         try {
           writeSync(fd, JSON.stringify({ pid: process.pid, boot: this.bootId, at: Date.now() }));
         } finally {
@@ -59,6 +61,10 @@ export class LockManager {
       } catch (e) {
         if (fd !== null) { try { closeSync(fd); } catch {} }
         if (!e || e.code !== 'EEXIST') {
+          // R15-P2-7：本进程创建了锁文件但写入失败（磁盘满/IO 错误）——留下 0 字节空锁
+          // 会让后续每次启动都 lock-unreadable 永久只读（README「勿手删」堵死手工恢复）；
+          // best-effort 删除自己刚创建的空锁，不留地雷
+          if (created) { try { unlinkSync(this.path); } catch {} }
           this.readOnly = true;
           // v0.9.0-m5.9（复审 R-P3-8）：目录创建失败时 reason 指向根因（父路径可能是文件/无权限）
           const hint = dirReady ? '' : '（数据目录创建失败——父路径可能是文件或无权限）';
@@ -70,6 +76,20 @@ export class LockManager {
       // 锁已存在：读持有者（半截文件先等再读）
       const holder = this._readHolder();
       if (holder === 'unreadable') {
+        // R15-P2-7：0 字节陈旧空锁自愈——create→write 是毫秒级两步，存活超过宽限窗的
+        // 空锁不可能是「正在写入的半截」，必为 create 后崩溃/写失败遗留。按陈旧垃圾
+        // 处理：删除重试。非空不可读（半截 JSON）保持「宁可只读」的冻结语义不变。
+        let staleZero = false;
+        try {
+          const st = statSync(this.path);
+          staleZero = st.size === 0 && Date.now() - st.mtimeMs > 10_000;
+        } catch { staleZero = false; }
+        if (staleZero) {
+          try { unlinkSync(this.path); } catch {}
+          this.onWarn('[wanjuan] 发现陈旧空锁（0 字节超 10s，create 后崩溃遗留）——已清理重试');
+          _sleep(30);
+          continue;
+        }
         this.readOnly = true;
         this.reason = 'lock-unreadable';
         this.onWarn('[wanjuan] 根锁存在但无法读取（疑似半截写入）——无法确认持有者死亡，宁可只读');

@@ -1,5 +1,5 @@
 // src/blocks.mjs
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
   openSync, writeFileSync, fsyncSync, closeSync,
   readFileSync, existsSync, renameSync, unlinkSync, readdirSync,
@@ -53,6 +53,13 @@ export class BlocksManager {
   readRaw(blockId, rawRef, { tolerant = false } = {}) {
     this.lastReadBadLines = 0; // R12-P3-1/4：坏行计数暴露给调用方（pushLog/披露用）
     const path = rawRef ? join(this.dir, rawRef) : this._rawPath(blockId);
+    // R15-P3-3：rawRef 越界防护——rawRef 来自账本事件（压缩器写入，可信），但手编/损坏
+    // 账本可携带 ../ 指向数据目录之外；解析结果必须落在数据目录内（与 decompress 的
+    // blockId 白名单同一防线家族）
+    const resolved = resolve(path);
+    if (!resolved.startsWith(resolve(this.dir) + sep)) {
+      throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(rawRef).slice(0, 80)}`);
+    }
     if (!existsSync(path)) {
       throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${path}），请运行 reconcile`);
     }
