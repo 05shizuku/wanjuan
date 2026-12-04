@@ -50,11 +50,14 @@ export class Restorer {
     const rawMsgs = this.blocks.readRaw(blockId, block.rawRef || undefined);
 
     if (mode === 'context') {
-      // 让账本跟上宿主（尾部追加后这些消息重新 active）
-      this.ledger.recordUnfold({ block: blockId, why: 'context' });
-      // v0.9.0-m5.9（复审 F1，P2）：content 轴回灌（公共方法，wj_unfold 修复路径同享）
-      this.enrichFromRaw(rawMsgs);
-      // v0.6.25：按 seq 升序返回——readRaw 按写入顺序读出，模型必须看到时间线连贯的历史
+      // v0.10.1（第 15 轮设计裁决，用户决策「改为不消费」）：档案调阅是只读操作——
+      // 不再 recordUnfold。旧语义下调阅一次即消费掉整个块：unfold 删块记录 → 指纹探针
+      // 10 分钟内把「不在表面」的消息全部驱逐 → raw 沦为孤儿被 reconcile 归档——此后
+      // 摘要搜不到、原文取不回，与 DESIGN 目标 4「任何被折叠的内容都不丢弃，按块可
+      // search、可 decompress」及 ADR-6（decompress = 尾部追加 tool result）冲突。
+      // 需要把原文恢复为活跃消息（误折叠纠正）请走 wj_unfold（显式、带 content 回灌）。
+      // 工具结果本身作为新消息入账，水位不少算，账本无需「跟上」。
+      // 按 seq 升序返回——readRaw 按写入顺序读出，模型必须看到时间线连贯的历史
       return rawMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     } else if (mode === 'file') {
       // 修：rawRef 是文件名（block.b1.raw.jsonl），正确路径在 blocks.dir 下

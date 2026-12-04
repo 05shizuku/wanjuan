@@ -2333,6 +2333,8 @@ test('v0.8.0-phase1a：只读实例执行全部工具——会话目录逐文件
       return t.handler(args);
     };
     // 全部工具：写类应被闸住并返回只读原因；读类正常工作
+    // v0.10.1（第 15 轮设计裁决）：wj_decompress context 改为档案只读——从「必须拒绝」
+    // 一类移入读类（只读实例可调阅；目录零变化断言对它是更强的保证）
     for (const [name, args] of [
       ['wj_report', {}],
       ['wj_search', { query: 'm' }],
@@ -2343,7 +2345,7 @@ test('v0.8.0-phase1a：只读实例执行全部工具——会话目录逐文件
     ]) {
       const r = await invoke(name, args);
       const text = typeof r === 'string' ? r : (r?.content?.[0]?.text ?? JSON.stringify(r));
-      if (['wj_compress', 'wj_reconcile', 'wj_unfold', 'wj_decompress'].includes(name)) {
+      if (['wj_compress', 'wj_reconcile', 'wj_unfold'].includes(name)) {
         assert.ok(text.includes('只读'), `${name} 应返回只读原因（实际：${String(text).slice(0, 60)}）`);
       }
     }
@@ -2378,17 +2380,23 @@ test('v0.8.2 方案③：wj_decompress 档案免责声明——原文包装在�
     const blockId = wj.compressor.compress({ ids: ['m1', 'm2'], summary: 's', sumTok: 3 });
     const t = registered.find((x) => x.name === 'wj_decompress');
     assert.ok(t, '前置：wj_decompress 已注册');
-    // file 模式先测（无副作用）；context 模式会 recordUnfold 删除块记录，必须放最后
+    // file 模式（路径字符串）不包装
     const resFile = await t.handler({ blockId, mode: 'file' });
     const textFile = resFile.content[0].text;
     assert.ok(!textFile.includes('说明'), 'file 模式（路径字符串）不包装');
     assert.ok(textFile.includes('.raw.jsonl'), 'file 模式返回路径');
+    // v0.10.1（第 15 轮设计裁决，用户决策「改为不消费」）：context 模式档案只读——
+    // 不再 recordUnfold，块保持折叠、可反复调阅（旧语义调阅即消费 → 指纹驱逐 → raw 孤儿）
     const res = await t.handler({ blockId });
     const parsed = JSON.parse(res.content[0].text);
     assert.ok(String(parsed.说明).includes('档案'), '应带档案免责声明');
-    assert.ok(String(parsed.说明).includes('不在当前上下文中'), '应说明非当前上下文');
+    assert.ok(String(parsed.说明).includes('只读调阅'), '应说明只读语义（v0.10.1）');
     assert.equal(parsed.恢复条数, 2, '恢复条数正确');
     assert.ok(Array.isArray(parsed.原文) && parsed.原文.length === 2, '原文数组完整');
+    assert.equal(wj.ledger.blocks.has(blockId), true, '档案只读：块记录不被删除（v0.10.1）');
+    assert.equal(wj.ledger.messages.get('m1').status, 'folded', '消息保持 folded（不消费）');
+    const res2 = await t.handler({ blockId });
+    assert.equal(JSON.parse(res2.content[0].text).恢复条数, 2, '第二次调阅仍完整（可反复调阅）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

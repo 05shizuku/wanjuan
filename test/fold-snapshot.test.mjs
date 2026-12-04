@@ -193,9 +193,14 @@ test('F1：物化 stub unfold 后 content 回灌，再折叠 raw 恢复完整原
     compressor.compress({ ids: ['u1'], summary: 's' });
     ledger.compactNow(); // stub 物化（快照三有：tok/at/seq，无 content）
     assert.equal(ledger.messages.get('u1').ev.content, undefined, '前置：物化 stub 无 content');
-    // decompress context → 从 raw 回灌内存 ev
+    // wj_unfold 修复路径 → 从 raw 回灌内存 ev
+    //（v0.10.1：decompress context 改为档案只读、不再 unfold；F1 回灌管线的需求方
+    // 是 wj_unfold——这里按其真实路径触发：recordUnfold + enrichFromRaw）
     const restorer = new Restorer({ ledger, blocks });
-    const msgs = restorer.decompress('b1', 'context');
+    const msgs = restorer.decompress('b1', 'context'); // 只读调阅：取 raw 不扰动账本
+    assert.equal(ledger.messages.get('u1').status, 'folded', '前置：调阅不改变折叠状态');
+    ledger.recordUnfold({ block: 'b1', why: 'repair' });
+    restorer.enrichFromRaw(msgs);
     assert.equal(msgs.length, 1);
     const m = ledger.messages.get('u1');
     assert.equal(m.status, 'active');

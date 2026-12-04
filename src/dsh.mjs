@@ -542,18 +542,15 @@ function buildTools(plugin) {
     ),
     makeTool(
       'wj_decompress',
-      '把已折叠的块恢复为原文。',
+      '调阅已折叠块的原文（档案只读：不改变折叠状态，块可反复调阅）。需要把原文恢复为活跃消息请用 wj_unfold。',
       {
         blockId: { type: 'string', description: '块 ID' },
-        mode: { type: 'string', description: '恢复模式' },
+        mode: { type: 'string', description: 'context（默认，返回原文，超预算截断）或 file（返回 raw 文件路径）' },
       },
       ['blockId'],
       (args) => {
-        // v0.8.0 根锁（复审⑥）：context 模式会写账本（recordUnfold）——只读实例明确拒绝，
-        // 否则出现「宿主侧已恢复原文、账本仍记 folded」的状态分裂
-        if (plugin.readOnly && (args.mode ?? 'context') !== 'file') {
-          return '只读实例：context 恢复需要写账本（会与持有根锁的实例分裂状态），请用 file 模式或到持有根锁的实例操作';
-        }
+        // v0.10.1（第 15 轮设计裁决）：context 模式不再写账本（档案只读）——只读实例可调阅。
+        // 旧闸门的前提「context 恢复需要写账本（recordUnfold）」已随消费语义一并退役。
         const wj = plugin._currentWj(); // 模型不知道 sessionId，跟随当前活跃会话
         const res = wj.restorer.decompress(args.blockId, args.mode ?? 'context');
         // v0.8.2（方案③）：档案免责声明——decompress 取回的是万卷自己存的副本，
@@ -572,7 +569,7 @@ function buildTools(plugin) {
           }
           const skipped = res.length - shown.length;
           return {
-            说明: '以下原文来自万卷档案（wj_decompress 档案调阅），是一次性取回，不在当前上下文中；宿主侧该段仍是折叠摘要。如需引用请注明来源是档案。'
+            说明: '以下原文来自万卷档案（wj_decompress 档案调阅），是只读调阅——块保持折叠状态、可反复调阅，本结果不在后续上下文中；宿主侧该段仍是折叠摘要。如需引用请注明来源是档案。'
               + (skipped > 0 ? ` ⚠️ 预算截断：仅返回前 ${shown.length} 条（约 ${usedTok} tok，预算 ${WJ_DECOMPRESS_TOK_BUDGET}），另有 ${skipped} 条未返回——需要完整原文请用 wj_decompress(mode:"file") 取文件路径后按需读取。` : ''),
             恢复条数: shown.length,
             ...(skipped > 0 ? { 未返回条数: skipped, 截断: true } : {}),
@@ -604,7 +601,7 @@ function buildTools(plugin) {
       ['blockId'],
       (args) => {
         // v0.8.0-phase1a（第三轮 P0）：只读闸门——unfold 写账本（recordUnfold → Store.append）
-        if (plugin.readOnly) return '只读实例：根目录锁被其他进程持有，wj_unfold 需要写账本，请到持有根锁的实例操作。';
+        if (plugin.readOnly) return '只读实例：根目录锁被其他进程持有，wj_unfold 需要写账本，请到持有根锁的实例操作。'; // 误折叠纠正仍需写账本；只读调阅原文请用 wj_decompress
         const wj = plugin._currentWj();
         // 不调 getBlock：unfold 的 _apply 会删除块记录（BlockError），消息计数天然幂等
         let count = 0;

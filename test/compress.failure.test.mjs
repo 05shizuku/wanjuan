@@ -185,17 +185,26 @@ test('pendingCompress 生命周期：失败后清账，后续折叠可用', () =
   } finally { cleanup(); }
 });
 
-// P1 修复守护：decompress(context) 后账本 unfold，块消失
-test('decompress(context)：成功后账本 unfold，块消失', () => {
+// v0.10.1（第 15 轮设计裁决，用户决策）：decompress(context) 是档案只读调阅——
+// 不 unfold、块保留。旧语义（调阅即消费：删块记录 → 指纹探针驱逐 → raw 沦为孤儿归档）
+// 让一次调阅永久销毁一份档案，与 DESIGN 目标 4「按块可 search、可 decompress」冲突
+test('decompress(context)：档案只读——不 unfold、块保留、可反复调阅', () => {
   const { ledger, compressor, restorer, cleanup } = fresh();
   try {
     ledger.recordMsg({ id: 'm1', tok: 10, content: 'x' });
     const b1 = compressor.compress({ range: ['m1', 'm1'], summary: 's1' });
     assert.equal(ledger.messages.get('m1').status, 'folded');
 
-    restorer.decompress(b1, 'context');
+    const first = restorer.decompress(b1, 'context');
+    const second = restorer.decompress(b1, 'context');
 
-    assert.equal(ledger.messages.get('m1').status, 'active');
-    assert.equal(ledger.getBlock(b1), undefined);
+    assert.equal(ledger.messages.get('m1').status, 'folded', '消息保持 folded（账本不被调阅扰动）');
+    assert.equal(ledger.getBlock(b1)?.id, b1, '块记录保留（可再搜、再取）');
+    assert.equal(first.length, 1, '原文照常返回');
+    assert.deepEqual(second, first, '二次调阅结果一致（不再「块不存在于账本中」）');
+    // 显式恢复活跃消息仍走 recordUnfold（wj_unfold 路径）
+    ledger.recordUnfold({ block: b1, why: 'repair' });
+    assert.equal(ledger.messages.get('m1').status, 'active', 'wj_unfold 语义不变');
+    assert.equal(ledger.getBlock(b1), undefined, 'wj_unfold 语义不变（删块记录）');
   } finally { cleanup(); }
 });
