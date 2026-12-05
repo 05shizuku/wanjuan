@@ -337,6 +337,7 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       }
     }
     // M5.2：压缩成功 → 消费该会话的 pending nudge（模型已响应）
+    let menuNote = '';
     try {
       // v0.7.5 P2-1：用入口快照 sid（await 期间实时指针可能切换）
       const pending = this._pendingNudge.get(sid);
@@ -352,13 +353,17 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
         if (hitCandidates.length > 0) {
           wj.nudge.recordAcceptCandidates(hitCandidates);
           this.pushLog('log', `[nudge] 接受：折叠覆盖 ${hitCandidates.length}/${pending.candidates.length} 个候选，已按命中候选清账`);
+          // R16（真机边界收尾，12-05 9c9f633a 实测）：成功侧披露——模型手里还拿着旧菜单
+          // 文本，第一次成功折叠后菜单即整份清账，其余候选有效性不再受保护；不披露则
+          // 模型沿用旧菜单 → 撞「区间无效」错误。错误侧提示 m5.16 已有，这里补成功侧。
+          menuNote = `；nudge 菜单已消耗（本次命中 ${hitCandidates.length}/${pending.candidates.length} 个候选）——旧菜单其余候选可能已失效，请勿继续沿用，继续压缩请自行判断区间或等最新提醒`;
         }
       }
       this._pendingNudge.delete(sid);
     } catch (e) {
       this.pushLog('warn', `[nudge] accept 记账失败：${e.message}`);
     }
-    return '✅ 已折叠';
+    return `✅ 已折叠${menuNote}`;
   }
 
   // v0.6.2 补桥：对「账本已折、宿主未折」的历史块补发 compactRegion，

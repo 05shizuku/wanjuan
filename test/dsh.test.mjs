@@ -1461,6 +1461,34 @@ test('M5.2：accept 链路——注入后 wj_compress 命中候选 → recordAcc
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('R16：wj_compress 成功侧披露 nudge 菜单消耗——返回值告知旧菜单失效（12-05 9c9f633a 实测边界）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    ctx.compaction = { compactRegion: async () => ({ ok: true }) };
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: 1000 + i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 4 ? 25000 : 10 } });
+    }
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999,
+      data: { turn: 5, reason: { kind: 'completed' } } });
+    const pending = ctx._wj._pendingNudge.get('s1');
+    assert.ok(pending, '前置：pending 已产出');
+    // 注入（模型拿到菜单文本）
+    await ctx._wj._preStepHandler({ agent: { id: 's1' }, turn: 5 }, async () => ({ messages: [{ id: 'm' }] }));
+    // 模型照菜单折叠第一个候选：返回值应披露菜单消耗（旧菜单不可尽信）
+    const out = await ctx._wj._toolCompress({ ids: ['u01'], summary: '接受 nudge 的折叠' });
+    assert.ok(out.includes('✅'), '折叠应成功');
+    assert.ok(out.includes('nudge 菜单已消耗'), '成功侧披露菜单消耗（R16）');
+    assert.ok(/命中 1\/\d+ 个候选/.test(out), '命中计数可见');
+    assert.ok(out.includes('请勿继续沿用'), '指引：勿沿用旧菜单');
+    // 无 pending 的手动折叠不受影响（无披露）
+    const out2 = await ctx._wj._toolCompress({ ids: ['u05', 'u06'], summary: '普通折叠' });
+    assert.ok(out2.includes('✅') && !out2.includes('nudge 菜单已消耗'), '无 pending 时无菜单披露');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('v0.6.30：k̂ 冷启动保护——observed 钳到 [0.5, 5.0] 并记 degraded', async () => {
   const { Estimator } = await import('../src/estimate.mjs');
   const est = new Estimator({ models: { t: { m: { window: 1000000 } } } });
