@@ -24,5 +24,9 @@
 
 # Enable the host compaction service wanjuan depends on (override, not insert:
 # these entries already exist in the host bundle, disabled by default).
-- { id: compaction-basic, disabled: false }
+# auto: false keeps the compactRegion API + /compact command but disarms the
+# host's own auto compaction engine -- wanjuan owns the compaction lane.
+# Two compactors racing on one session crashed the host process (2026-12-08:
+# basic-compaction 15s retry loop vs wanjuan surface churn, exit code 1).
+- { id: compaction-basic, disabled: false, config: { auto: false } }
 - { id: command-compact, disabled: false }
