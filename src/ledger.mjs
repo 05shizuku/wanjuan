@@ -26,7 +26,9 @@ export class Ledger {
     };
     this._replay();
     // M4.1：账本自压缩——事件超阈值时生成等价极简流并归档旧卷（重放延迟有界）
-    if (this._lastReplayEventCount > this._compactionThreshold) {
+    // 只读审计/并发降级实例只负责重放，不应尝试触发写路径；Store 虽会拒绝 compact，
+    // 但旧逻辑仍会制造无意义的 compact-fail degraded 噪音。
+    if (!this.store.readOnly && this._lastReplayEventCount > this._compactionThreshold) {
       try { this.compactNow(); } catch { this._degrade('compact-fail'); }
     }
   }

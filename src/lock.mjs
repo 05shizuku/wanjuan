@@ -8,6 +8,7 @@
 //   4. 不做双槽指针（复审 pushback：renameSync+REPLACE_EXISTING 已是原子原语，
 //      双槽引入新状态机和新失败模式而非可靠性——CURRENT 单槽 + 损坏回退扫描留给代际批）。
 import { openSync, writeSync, closeSync, readFileSync, unlinkSync, mkdirSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 const LOCK_NAME = 'wanjuan.lock';
@@ -31,6 +32,8 @@ export class LockManager {
     this.holder = null;
     this.reason = '';
     this._exitHooked = false;
+    // 每次持锁生成独立所有权令牌；PID 只能证明进程身份，不能证明锁文件仍属于本实例。
+    this.ownerToken = randomUUID();
   }
 
   acquire() {
@@ -49,7 +52,7 @@ export class LockManager {
         fd = openSync(this.path, 'wx');
         created = true;
         try {
-          writeSync(fd, JSON.stringify({ pid: process.pid, boot: this.bootId, at: Date.now() }));
+          writeSync(fd, JSON.stringify({ pid: process.pid, boot: this.bootId, at: Date.now(), token: this.ownerToken }));
         } finally {
           closeSync(fd);
         }
@@ -130,11 +133,25 @@ export class LockManager {
     try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
   }
 
+  // 显式释放与进程退出共用同一条路径。只有磁盘令牌仍匹配本实例时才删锁，
+  // 防止锁文件被替换/接管后，旧实例退出时误删新实例的锁。
+  release() {
+    if (!this.acquired) return false;
+    let removed = false;
+    try {
+      const current = JSON.parse(readFileSync(this.path, 'utf8'));
+      if (current?.pid === process.pid && current?.token === this.ownerToken) {
+        unlinkSync(this.path);
+        removed = true;
+      }
+    } catch { /* 锁已不存在或不可读：不猜测、不删除 */ }
+    this.acquired = false;
+    return removed;
+  }
+
   _hookExit() {
     if (this._exitHooked) return;
     this._exitHooked = true;
-    process.on('exit', () => {
-      try { if (this.acquired) unlinkSync(this.path); } catch {}
-    });
+    process.on('exit', () => { this.release(); });
   }
 }

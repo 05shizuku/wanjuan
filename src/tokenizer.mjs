@@ -21,8 +21,10 @@ function extractText(blocks) {
     // reasoning 块整体漏算 thinking（偏晚折叠的危险方向）；两者是不同内容各占各的 token
     if (typeof b.text === 'string') out += b.text;
     if (typeof b.thinking === 'string') out += b.thinking;
-    else if (b.type === 'tool-call') out += (b.name ?? '') + (typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? '')); // v0.7.6 P2(C1)：object arguments 原拼接成 "[object Object]" 漏算
-    else if (typeof b.content === 'string') out += b.content; // v0.7.6 P2(C1)：string 型 content——巨大工具载荷按 1 tok 入账的漏洞
+    // 这些字段在部分宿主块中可以并存，必须独立累计；不能用 else-if，
+    // 否则只要存在 thinking，就会漏掉同块的 tool-call arguments/content。
+    if (b.type === 'tool-call') out += (b.name ?? '') + (typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? '')); // v0.7.6 P2(C1)：object arguments 原拼接成 "[object Object]" 漏算
+    if (typeof b.content === 'string') out += b.content; // v0.7.6 P2(C1)：string 型 content——巨大工具载荷按 1 tok 入账的漏洞
     else if (Array.isArray(b.content)) out += extractText(b.content);
   }
   return out;

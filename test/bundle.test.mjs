@@ -39,3 +39,9 @@ test('文档卫生：README 测试数三处与实际用例数一致', () => {
   assert.equal(Number(badge[1]), count, `README 徽章测试数 ${badge[1]} ≠ 实际 ${count}——请同步`);
   assert.equal(Number(quick[1]), count, `README Quick Start 测试数 ${quick[1]} ≠ 实际 ${count}——请同步`);
 });
+
+test('bundle：compaction-basic 保留服务但关闭宿主自动引擎（万卷独家接管）', () => {
+  const patch = readFileSync(join(root, 'dsh.bundle.patch.yml'), 'utf8');
+  assert.match(patch, /id: compaction-basic, disabled: false, config: \{ auto: false \}/);
+  assert.match(patch, /id: command-compact, disabled: false/);
+});

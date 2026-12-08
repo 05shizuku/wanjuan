@@ -4,7 +4,7 @@
 >
 > 版本演进史见 [CHANGELOG.md](CHANGELOG.md)。
 
-[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-293%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
+[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-299%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
 
 **万卷** 是一个为 LLM 宿主（如 DeepSeek Harness）设计的**上下文压缩内核**。纯原生 Node.js ESM（>= 20），运行时零第三方依赖（唯一例外：Config schema 复用宿主同款 `@deepseek-ai/schemastery`，仅声明用，v0.9.0-m5.4a），以事件溯源（Event Sourcing）与「前缀纪律」为根基，解决长对话场景下的窗口爆炸与 KV 缓存失效问题。
 
@@ -92,7 +92,7 @@ flowchart TB
 - **桥接超时兜底**：宿主摘要挂死 180s（`bridgeTimeoutMs` 可调）转瞬态失败，不永久阻塞手动路径。
 - **自包含依赖**：bundle patch 自动启用宿主 `compaction-basic`（纯 ASCII patch 文件，防编码事故），安装即完整。
 - **启动环境探针**：压缩服务缺失时启动即大字报警，绝不静默待机。
-- **防弹测试**：293 个自动化测试用例（含大量失败注入 + 宿主边界模糊测试），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
+- **防弹测试**：299 个自动化测试用例（含大量失败注入 + 宿主边界模糊测试），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
 - **账本 append 无 fsync 的取舍（v0.7.7 明示；v0.9.0-m5.9 权衡评估定案）**：断电最多丢尾部事件；块原文（raw）带 fsync 永远完整；重启后由指纹探针从宿主表面重建。评估（量级估算）：给每条 append 加 fsync ≈ 0.5-2ms/事件（10 万事件会话累积 50-200s 阻塞，不可接受），WAL 组提交可解但复杂度不成比例——现状四层各自匹配恢复语义（①账本 append 数据面：丢尾部→回溯重建兜底；②raw/meta/compact 原文面：已 fsync；③requests 遥测面：可丢；④wanjuan.log 审计面：可丢），维持现状。
 
 ## 🧩 已知未接线（预留模块）
@@ -115,7 +115,7 @@ flowchart TB
 - **压缩流格式（v0.9.0 / v0.9.0-m5.8 更新）**：压缩流不再携带折叠消息元数据（fold/evict 的 `ids` 数组在重放时物化消息存根，等价承载 wj_unfold 计数/再折叠保护）。**m5.8 起 fold 事件可选携带 `stubs` 快照（tok/at/seq）**：新流重放的 fold 存根「三有」，月报 NaN、锚点扫描与指纹驱逐对存根失明等退化消除（**evict 存根仍三无**——设计裁决见 docs/fold快照设计草案.md「明确不做」）；旧版本万卷读新流（未知字段忽略）回退三无存根现状、静默缺失折叠消息记录——归档卷仍持全量历史、原文可达；跨版本混用请以最新版本为准。超 2 万条折叠不带快照（字节防膨胀保险丝，记 degraded: stub-snapshot-skipped）。
 
 - **消息入账 tok 为启发式估算**：字符串与 ContentBlock 数组同口径（CJK 1.2 / 其他 0.25，v0.6.22 起数组分支已对齐）——非精确 tokenizer，残余偏差由 k̂ 校准吸收；口径已统一于 `src/tokenizer.mjs` 单一来源（M5.4 交付）。
-- **归因分类未完成**：`missKind` 当前只产出 `new / unattributed`，完整归因 M5 交付。
+- **归因分类置信度边界**：`missKind` 已覆盖预期内与异常侧九类；其中 `ttl-suspect / abort` 属启发式归因，`host-bootstrap / provider-miss` 属形态归因，`unattributed` 是证据不足时的保守出口。不要把启发式标签解释为供应商或宿主的确定性责任结论。
 - **宿主 compaction 异步契约**（上游问题，已报备）：宿主的自动摘要是异步的（可跨 turn 边界），而 loader 要求 compaction/start+end 关在同一个 turn 内——摘要失败或迟到时 end 落在 turn/end 之后，整本日志被判损坏，会话从侧栏消失（磁盘档还在）。万卷侧已修两刀：补偿前等待重扫（防双 end）+「no open turn」挂起重试（防终态停摆）；根治需宿主 loader 容忍跨 turn 的 compaction 对。
 - **k̂ 冷启动双向偏差**：万卷挂载时账本只见挂载后的新增消息，挂载前历史（system prompt / tools / 对话）账本看不到。v0.6.30 的 observed clip（[0.5, 5.0]）阻止 k̂ 飞百倍（k̂=118 → 5.0），但引入两个持续偏差：**早期低估**（estRaw 小时 estFinal 远低于真实 input，该折不折）、**中期虚高**（estRaw 涨到几十万后 k̂ 仍停在 5.0 未收敛——EMA α=0.2 半衰期约 3 样本、约 15 轮才收敛——estFinal 虚高约 5 倍，可能误触发折叠）；约 15 轮后收敛到 ~1.0 恢复准确。根治方案 baseline 附加量模型已交付（`estFinal = estRaw × k̂ × 1.05`，baseline 在水位处加法吸收）。可观测信号：`requests.jsonl` 的 `degraded: khat-observed-clipped`。
 - **跨量级切窗口**：从大窗口模型切到小窗口（如 1M → 256K）时，首轮会全量折叠账本；若宿主 compaction 因超窗口失败，账本保持折叠、宿主侧上下文需重启 DSH 或开新会话恢复（failed 桥接已有 30 分钟冷却，不会无限重试）。建议跨量级切换时主动开新会话。
@@ -145,7 +145,7 @@ flowchart TB
 ```bash
 # 获取代码并自检
 git clone https://github.com/05shizuku/wanjuan.git
-cd wanjuan && npm test        # 预期 293 个用例全绿
+cd wanjuan && npm test        # 预期 299 个用例全绿
 
 # 挂进 DSH profile（junction/软链到 profile 的 node_modules）
 # Windows: mklink /J "<profile>\node_modules\wanjuan" "<本仓库>"
