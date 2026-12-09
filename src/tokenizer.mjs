@@ -13,6 +13,17 @@
 // v0.7.5 P1-2：递归提取文本——宿主块词汇 text/reasoning/image/tool-call/tool-result，
 // tool-result 载荷在嵌套 content 数组、reasoning 载荷在 thinking 字段（此前漏算，
 // 工具输出整条按 ~1 tok 入账——代理会话中最大的 token 类）
+function _stringifyToolArguments(value) {
+  // 宿主消息对象通常是 JSON 值，但插件边界不能假设 arguments 一定可 JSON.stringify。
+  // BigInt / 循环引用等异常对象不应让 turn/end 处理链直接抛错并带崩宿主。
+  if (typeof value === 'string') return value;
+  try { return JSON.stringify(value ?? '') ?? String(value ?? ''); }
+  catch {
+    try { return String(value ?? '[unserializable]'); }
+    catch { return '[unserializable tool arguments]'; }
+  }
+}
+
 function extractText(blocks) {
   let out = '';
   for (const b of blocks) {
@@ -23,7 +34,7 @@ function extractText(blocks) {
     if (typeof b.thinking === 'string') out += b.thinking;
     // 这些字段在部分宿主块中可以并存，必须独立累计；不能用 else-if，
     // 否则只要存在 thinking，就会漏掉同块的 tool-call arguments/content。
-    if (b.type === 'tool-call') out += (b.name ?? '') + (typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? '')); // v0.7.6 P2(C1)：object arguments 原拼接成 "[object Object]" 漏算
+    if (b.type === 'tool-call') out += (typeof b.name === 'string' ? b.name : '') + _stringifyToolArguments(b.arguments); // 非 JSON 参数降级为安全字符串，不能让宿主事件链崩溃
     if (typeof b.content === 'string') out += b.content; // v0.7.6 P2(C1)：string 型 content——巨大工具载荷按 1 tok 入账的漏洞
     else if (Array.isArray(b.content)) out += extractText(b.content);
   }
