@@ -86,6 +86,26 @@ test('append：DAG 共享对象正确展开（DFS 染色回溯，不误标 circu
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('append：get+ownKeys 双抛 Proxy 事件——骨架与日志全链路不冒泡（收口 A 实测复现闭环）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-store-gettrap-'));
+  try {
+    const warns = [];
+    const s = new Store({ dir, onWarn: (m) => warns.push(m) });
+    // 属性读取即抛 + Object.keys 即抛：首试 stringify 抛、_sanitize 的 Object.keys 抛、
+    // 骨架/日志的属性求值也抛——旧实现在骨架属性求值与 onWarn 模板两处冒泡
+    const hostile = new Proxy({}, {
+      get() { throw new Error('get!'); },
+      ownKeys() { throw new Error('keys!'); },
+    });
+    let stored;
+    assert.doesNotThrow(() => { stored = s.append(hostile); }, '全链路兜底不得冒泡');
+    assert.equal(stored.k, '[unstringifiable]', '骨架 k 占位');
+    assert.equal(stored.degraded, 'unserializable-event', '骨架降级标记');
+    assert.equal(stored.id, '[unstringifiable]', '骨架 id 占位');
+    assert.ok(warns.some((m) => m.includes('[unstringifiable]')), '消毒 warn 应正常发出（占位符化）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('append：终极兜底骨架自身免疫 BigInt k/id（复审 R3，二次抛不得冒泡）', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-store-skel-'));
   try {

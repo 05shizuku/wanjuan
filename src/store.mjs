@@ -6,6 +6,16 @@ import { join } from 'node:path';
 
 const SEG_RE = /^ledger\.(\d{4})\.jsonl$/;
 
+// 复审 R7/R8：骨架与消毒日志共用的安全字符串化——属性求值以 thunk 形式进 try
+//（求值本身可能抛：get-trap Proxy），undefined/null 透传，其余 String()（Symbol 走
+// ToString 特例安全），任何异常降级 '[unstringifiable]'——兜底自身零冒泡
+function _safeStr(thunk) {
+  try {
+    const v = thunk();
+    return v === undefined || v === null ? v : String(v);
+  } catch { return '[unstringifiable]'; }
+}
+
 export class Store {
   static _compactSeq = 0; // v0.9.0-m5.6（复审 B-P2-3）：归档目录名去重序号（同毫秒两次 compact 防碰撞）
   constructor({ dir, segBytes = 100 * 1024 * 1024, blockMaxBytes = 4 * 1024 * 1024, onWarn, readOnly = false } = {}) {
@@ -107,25 +117,19 @@ export class Store {
       } catch (e2) {
         // 复审 R3（分片 A 探针实证）：骨架字段显式字符串化——k/id 本身含 BigInt 时
         // 骨架的 JSON.stringify 会二次抛错冒泡出 append，兜底自身不得有洞；
-        // R4（收口审核）：String 外再包 try/catch——病态 k/id（get-trap proxy 等读取即抛）
-        // 不得从兜底冒泡（String(Symbol) 走 ToString 特例返回 'Symbol(s)'，安全）；
         // R7（片1 P2-1 实测复现）：属性求值本身（ev 是 get+ownKeys 双抛 Proxy）也须在
-        // try 内——求值发生在 str 调用之外则 catch 形同虚设，thunk 化彻底闭环
-        const str = (thunk) => {
-          try {
-            const v = thunk();
-            return v === undefined || v === null ? v : String(v);
-          } catch { return '[unstringifiable]'; }
-        };
+        // try 内——求值发生在调用之外则 catch 形同虚设，thunk 化彻底闭环
         clean = {
-          k: str(() => ev?.k),
-          id: str(() => ev?.id),
+          k: _safeStr(() => ev?.k),
+          id: _safeStr(() => ev?.id),
           degraded: 'unserializable-event',
-          note: str(() => e2?.message ?? e2),
+          note: _safeStr(() => e2?.message ?? e2),
         };
         line = JSON.stringify(clean) + '\n';
       }
-      this.onWarn(`事件 k=${ev?.k ?? '?'}（id=${ev?.id ?? '?'}）含不可序列化值（${e?.message ?? e}），已消毒降级入账`);
+      // R8（收口 A 探针实证）：日志模板的属性求值同样走 _safeStr——ev 是 get-trap Proxy
+      // 时裸求值 ev?.k 会在兜底路径第二冒泡点抛出，与骨架同源闭环
+      this.onWarn(`事件 k=${_safeStr(() => ev?.k) ?? '?'}（id=${_safeStr(() => ev?.id) ?? '?'}）含不可序列化值（${_safeStr(() => e2?.message ?? e2)}），已消毒降级入账`);
     }
     this._rotateIfNeeded(Buffer.byteLength(line));
     // v0.6.14：崩溃半行隔离——强杀可能留下无换行符的半行 JSON，若直接追加，

@@ -1394,7 +1394,10 @@ export function apply(ctx, config = {}) {
               if (backfilled > 0) plugin.pushLog('warn', `v0.7 启动回溯：从宿主表面回填 ${backfilled} 条挂载前消息（账本现在覆盖全会话）`);
             }
           } catch (e) { plugin.pushLog('warn', `启动回溯失败：${e.message}`); }
-          return plugin._autoReconcile?.();
+          // 复审 R8（收口 B）：冷启动补桥快照本会话——踢脚体内多 await（busyLockRepair ≥3s
+          // + 启动回溯）期间 _currentSessionId 可被并发会话事件改写，无参绑定会把 A 的
+          // 冷启动补桥错绑 B 并占用其限流额度
+          return plugin._autoReconcile?.(sessionId);
         }).catch(() => {});
       }
 
