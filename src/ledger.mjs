@@ -19,11 +19,16 @@ export class Ledger {
     // M4.3：运行期追加计数——turn/end 跨阈值时摊销式压缩。启动路径只在重放完成后做
     // 一次性压缩（不额外增加一次全量重放）；v0.9.0-m5.6 措辞修正（复审 B-P3-1）。
     this._appendsSinceCompact = 0;
-    const rawAppend = this.store.append.bind(this.store);
-    this.store.append = (ev) => {
-      this._appendsSinceCompact += 1;
-      return rawAppend(ev);
-    };
+    // 复审 R7（片1 P3③）：防重复包装——同一 Store 误配第二个 Ledger 时不再双层劫持
+    //（否则每次 append 计数叠加、_appendsSinceCompact 虚高提前触发压缩；钩子归首次装配）
+    if (!this.store._wjAppendHooked) {
+      this.store._wjAppendHooked = true;
+      const rawAppend = this.store.append.bind(this.store);
+      this.store.append = (ev) => {
+        this._appendsSinceCompact += 1;
+        return rawAppend(ev);
+      };
+    }
     this._replay();
     // M4.1：账本自压缩——事件超阈值时生成等价极简流并归档旧卷（重放延迟有界）
     // 只读审计/并发降级实例只负责重放，不应尝试触发写路径；Store 虽会拒绝 compact，
@@ -48,11 +53,15 @@ export class Ledger {
       if (!this.messages.has(ev.id)) this.messages.set(ev.id, { ev, status: 'active' });
     } else if (ev.k === 'mut') {
       const m = this.messages.get(ev.id);
-      if (m) {
+      if (m && m.status === 'active') {
         m.ev = { ...m.ev, ...(ev.bytes !== undefined ? { bytes: ev.bytes } : {}) }; // v0.7.6 P2(C1)+v0.7.7 P2-8(D)：content/bytes 缺失都不得抹掉原值
         if (ev.content !== undefined) m.ev.content = ev.content;
         if (ev.tok !== undefined) m.ev.tok = ev.tok; // M4：突变后 token 估算同步更新，水位不漂移
         m.ev.mutatedAt = ev.at;
+      } else if (m) {
+        // 复审 R7（片1 P3⑥）：与 recordMut 运行期校验对称——重放乱序 mut（fold/evict 之后的
+        // 手写/损坏账本）不得改写 folded/evicted stub 的 ev（三态语义一致，可见化）
+        this._degrade('mut-on-nonactive');
       } else {
         this._degrade('orphan-mut'); // v0.9.0-m5.9：孤儿突变（目标不存在/未物化）可见化（模型自适应待办兑现）
       }
@@ -204,6 +213,9 @@ export class Ledger {
     if (Array.isArray(ids)) {
       // M3 精确集合折叠：不依赖 id 字典序（宿主 UUID id 的时间序与字典序无关）
       if (ids.length === 0) throw new InvariantError('归属唯一', `fold ${block} 的 ids 为空`);
+      // 复审 R7（片1 P3④）：重复 id 校验——compress 入口已有，直接调用路径补齐
+      //（Set 去重后计数不齐会误报「不在活跃消息中」）
+      if (new Set(ids).size !== ids.length) throw new InvariantError('归属唯一', `fold ${block} 的 ids 含重复元素`);
       // v0.9.0-m5.8（根修⑥）：stubs 前置校验（append 先于校验的坏事件落盘问题族，B-P2-1 范式）
       // 形状 + 语义双查（复审 F2）：孤儿 id（不在 ids 中）/重复 id 一律拒绝
       if (stubs !== undefined) {
@@ -269,7 +281,10 @@ export class Ledger {
     // v0.9.0-m5.6（复审 B-P1-2）：append 前校验——虚拟父块不可展开（否则坏事件落盘、
     // 重放永久 degraded）。要恢复层级内容请 unfold 其叶子块（wj_decompress 已支持父块递归）。
     const target = this.blocks.get(block);
-    if (target && target.range == null && !Array.isArray(target.ids)) {
+    // 复审 R7（片1 P3②）：目标块不存在 append 前拦截——旧语义 no-op 坏事件落盘，
+    // 违反 B-P2-1「append 前校验」范式（重放永久 no-op 事件积累）
+    if (!target) throw new InvariantError('归属唯一', `unfold 目标块 ${block} 不存在（已展开过或从未折叠）`);
+    if (target.range == null && !Array.isArray(target.ids)) {
       throw new InvariantError('原文可达', `块 ${block} 是晋升虚拟父块（无独立原文区间），不可 unfold；请 unfold 其叶子块`);
     }
     const ev = { k: 'unfold', block, why };
@@ -334,8 +349,16 @@ export class Ledger {
     // v0.7.7 P1-7(D)：单趟扫描建 blockId→[min,max] 映射——原 O(消息×块) 嵌套在
     // 10 万消息 × 1 千块 = 1 亿次迭代，长会话 turn/end 撞阈值那轮会卡停宿主事件循环。
     const spanByBlock = new Map();
+    // 复审 R7（片1 P2-2 实测复现）：旧 range-only fold（m5.8 前账本，无 ids 无 stubs）的
+    // folded 消息在极简流中必须有 ids 载体——否则重放区间扫描只标记已存在消息，被丢弃的
+    // folded 消息永久蒸发（unfold 计 0 不可恢复）。从内存 folded 状态重建 id 集合。
+    const idsByBlock = new Map();
     for (const m of this.messages.values()) {
-      if (m.status !== 'folded' || typeof m.ev.seq !== 'number' || !m.blockId) continue;
+      if (m.status !== 'folded' || !m.blockId) continue;
+      let bucket = idsByBlock.get(m.blockId);
+      if (!bucket) { bucket = []; idsByBlock.set(m.blockId, bucket); }
+      bucket.push(m.ev.id);
+      if (typeof m.ev.seq !== 'number') continue;
       const cur = spanByBlock.get(m.blockId);
       if (!cur) spanByBlock.set(m.blockId, [m.ev.seq, m.ev.seq]);
       else { if (m.ev.seq < cur[0]) cur[0] = m.ev.seq; if (m.ev.seq > cur[1]) cur[1] = m.ev.seq; }
@@ -345,8 +368,10 @@ export class Ledger {
       // （replay 旧语义解构 null 崩溃 → 0000 卷砖化 → 重启全会话离线）。层级由 promote 事件重建。
       if (b.range == null && !b.ids) continue;
       const span = spanByBlock.get(b.id) ?? (b.seqSpan ?? null); // v0.6.12 审计增强
+      // R7：新格式用事件携带的 ids（权威）；旧 range fold 回退内存重建的折叠消息集合
+      const ids = b.ids ?? (idsByBlock.get(b.id) ?? undefined);
       out.push({ k: 'fold', block: b.id, tier: b.tier, range: b.range, srcTok: b.srcTok, sumTok: b.sumTok, rawRef: b.rawRef,
-        ...(b.ids ? { ids: b.ids } : {}), ...(b.stubs ? { stubs: b.stubs } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
+        ...(ids && ids.length > 0 ? { ids } : {}), ...(b.stubs ? { stubs: b.stubs } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
     }
     if (evictedIds.length > 0) out.push({ k: 'evict', ids: evictedIds }); // v0.7.9 N-1：驱逐状态随流恢复
     for (const b of this.blocks.values()) {

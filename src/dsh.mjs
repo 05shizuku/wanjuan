@@ -372,7 +372,10 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
 
   // v0.6.2 补桥：对「账本已折、宿主未折」的历史块补发 compactRegion，
   // 修复审查指出的「白折」错位（水位低估、真实上下文仍堆满老消息）。
-  async _toolReconcile() {
+  // 复审 R6（片2 P2-2）：sidOverride 入口——自动补桥在 foldBridge 链 settle 后才执行
+  // （多批可达 15min+），期间 _currentSessionId 可能切走；调度方快照发起会话传入，
+  // 限流键与 entrySid 恒归发起会话（A 刚折的块不再延迟到 A 复活才有补桥）。
+  async _toolReconcile(sidOverride = null) {
     // v0.8.0-phase1a（第三轮 P0）：只读闸门优先于影子模式
     if (this.readOnly) return '只读实例：根目录锁被其他进程持有，wj_reconcile 需要写账本与宿主表面，请到持有根锁的实例操作。';
     if (this.shadowMode) return '影子模式：不执行补桥。';
@@ -380,7 +383,7 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
     if (!this._lastHostSession) return '跳过（尚无宿主 session 引用，等首个会话事件后可用）。';
     // v0.7.5 P1-1：入口快照会话指针——循环 await（桥接最长 180s）期间实时指针可能切到
     // 其他会话，把 A 的 seq 区间错压到 B 的 surface、把 A 的块状态写进 B 的 host-bridge.json
-    const entrySid = this._currentSessionId ?? 'default';
+    const entrySid = sidOverride ?? this._currentSessionId ?? 'default';
     const hostSession = this._hostSessions?.get(entrySid) ?? this._lastHostSession; // v0.7.7 P1-4(D)：按入口会话取
     const srec = this.getOrCreate(entrySid);
     const wj = srec.wj;
@@ -615,6 +618,9 @@ function buildTools(plugin) {
       (args) => {
         // v0.8.0-phase1a（第三轮 P0）：只读闸门——unfold 写账本（recordUnfold → Store.append）
         if (plugin.readOnly) return '只读实例：根目录锁被其他进程持有，wj_unfold 需要写账本，请到持有根锁的实例操作。'; // 误折叠纠正仍需写账本；只读调阅原文请用 wj_decompress
+        // 复审 R6（片2 P3-1）：影子模式闸门——Config 声明「写类工具全停」，unfold 与
+        // wj_compress/wj_reconcile 同族（写账本），此前漏 gate 与声明面矛盾
+        if (plugin.shadowMode) return '影子模式：只提示，不真的折叠——wj_unfold 的账本写入已停用。';
         const wj = plugin._currentWj();
         // 不调 getBlock：unfold 的 _apply 会删除块记录（BlockError），消息计数天然幂等
         let count = 0;
@@ -1270,14 +1276,28 @@ export function apply(ctx, config = {}) {
             if (msg.includes('lock is already active') && (plugin._bridgeInFlight ?? 0) <= 1) {
               const repaired = await busyLockRepair(session, sid); // v0.7.6：带 sid 判宽限窗
               if (repaired) {
+                // 复审 R6（片2 P2-1）：解锁重试与主路径同受超时保护——catch 入口已清原
+                // bridgeTimer，此处裸 await 在宿主挂起时永不 settle → .finally 不执行 →
+                // _bridgeInFlight 永久 +1（僵尸豁免被永久污染、foldSeq 链卡死）。
+                let retryTimer;
+                const retryTimeout = new Promise((_, rej) => {
+                  retryTimer = setTimeout(() => {
+                    try { ac.abort(new Error('wanjuan: retry timeout')); } catch {}
+                    rej(new Error(`M3.5：解锁重试超时（${Math.round(timeoutMs / 1000)}s）`));
+                  }, timeoutMs);
+                });
+                if (retryTimer.unref) retryTimer.unref();
+                retryTimeout.catch(() => {}); // race 由 compactRegion 先 settle 时防 unhandledRejection
                 try {
                   // v0.9.0-m5.6（复审 A-P1-2，P1）：重试使用锚点重解析后的有效区间——
                   // 宿主表面漂移后原入参区间必失败，白耗一次宿主调用。
-                  const res = await svc.compactRegion(effStart, effEnd, agent, ac.signal);
+                  const res = await Promise.race([svc.compactRegion(effStart, effEnd, agent, ac.signal), retryTimeout]);
+                  clearTimeout(retryTimer);
                   markBridge(sid, blockId, 'ok');
                   plugin.pushLog('log', `M3.5：宿主原生压缩完成（遗留锁解锁后重试，seq ${effStart}→${effEnd}）`);
                   return;
                 } catch (retryErr) {
+                  clearTimeout(retryTimer);
                   msg = String(retryErr?.message ?? retryErr);
                 }
               }
@@ -1308,15 +1328,17 @@ export function apply(ctx, config = {}) {
   plugin.tryHostCompaction = tryHostCompaction; // 手动折叠路径复用同一桥接
   plugin._windowCache = _windowCache; // 测试与诊断挂钩
   // v0.6.4：自动补桥（10 分钟限流）。turn/end 时排队执行；候选只含未达终态的块。
-  plugin._autoReconcile = () => {
+  plugin._autoReconcile = (sidOverride = null) => {
     const now = Date.now();
     // v0.7.9 P2-10：限流按会话（全局槽让 B 会话的补桥被 A 的额度挡 10 分钟）
-    const sidKey = plugin._currentSessionId ?? 'default';
+    // 复审 R6（片2 P2-2）：sidOverride 快照——foldBridge 链 settle 后执行时不再绑定
+    // 实时 _currentSessionId（期间可能已切走），恒归发起会话
+    const sidKey = sidOverride ?? plugin._currentSessionId ?? 'default';
     plugin._lastAutoReconcileMap = plugin._lastAutoReconcileMap ?? new Map();
     if (now - (plugin._lastAutoReconcileMap.get(sidKey) ?? 0) < 10 * 60 * 1000) return Promise.resolve('限流跳过');
     plugin._lastAutoReconcileMap.set(sidKey, now);
     return Promise.resolve()
-      .then(() => plugin._toolReconcile())
+      .then(() => plugin._toolReconcile(sidOverride))
       .then((r) => {
         if (r && !r.includes('没有需要补桥') && !r.startsWith('跳过') && !r.includes('已终态')) plugin.pushLog('log', `自动补桥：\n${r}`);
         return r;
@@ -1712,8 +1734,9 @@ export function apply(ctx, config = {}) {
             plugin.pushLog('warn', `⚠️ 水位达到 ${(usageRatio * 100).toFixed(1)}%，nudge 被降频规则过滤（建议主动调用 wj_compress 折叠最老消息${span}）。`);
           }
         }
-        // v0.6.4：自动补桥——本轮若有折叠桥接则排队在其后，避免宿主并发压缩冲突
-        Promise.resolve(foldBridge).then(() => plugin._autoReconcile?.()).catch(() => {});
+        // v0.6.4：自动补桥——本轮若有折叠桥接则排队在其后，避免宿主并发压缩冲突；
+        // 复审 R6（片2 P2-2）：快照本 turn 的 sessionId 传入，链 settle 后仍归本会话
+        Promise.resolve(foldBridge).then(() => plugin._autoReconcile?.(sessionId)).catch(() => {});
       }
     } catch (e) {
       plugin.pushLog('warn', `session/event ${ev.type} fail: ${e.message}`);

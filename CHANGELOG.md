@@ -12,8 +12,9 @@
 - **recordFold 畸形 range 前置拦截（复审 #3）**：非 [string,string] 二元组抛 `InvariantError('参数完备')`，坏事件不落盘；assertInvariants/月报块级 srcTok/sumTok 用 Number.isFinite 硬化防 NaN（复审 #1/#2/#7）。
 - **突变吸收失败 loud（复审 #4）**：store 只读等场景下 mut 写入失败记 warn，不再静默丢突变；4 处 `(map ?? new Map()).set()` 写入即弃陷阱写法清除（复审 #5）。
 - **打磨项**：删除 `plugin._bridgeStatus` 死槽（复审 P3-1）；wj_reconcile 对 promote 虚拟父块静默跳过（P3-5）；rawRef 越界防护 Windows 大小写不敏感（P3-6）；full-audit 水位段逐行跳坏行（P3-2）；decompress-audit 改 readOnly Store + unfold 口径措辞更新（P3-3）。
-- 新增 9 个回归钉（序列化消毒/DAG 展开/骨架免疫/畸形 range/NaN 防御/mut loud/桥接防翻转/服务缺失收敛）；测试 301 → 310 全绿。
+- 新增 9 个回归钉（序列化消毒/DAG 展开/骨架免疫/畸形 range/NaN 防御/mut loud/桥接防翻转/服务缺失收敛）；测试 301 → 312 全绿。
 - **第三轮复审收口（分片审核）**：_sanitize 补 DFS 染色回溯（DAG 共享对象不再误标 [circular]）；终极兜底骨架 k/id 显式字符串化 + try/catch 免疫（BigInt/病态 k/id 不再二次抛错冒泡，String(Symbol) 特例经探针证实安全）；清 _bridgeStatus 陈旧注释与测试别名死写。
+- **第四轮全量复审（5 分片 fresh-eyes）**：lock 竞态 ENOENT 盲区修复（持有者竞态窗内释放不再误判 lock-unreadable 只读，回外层重试 wx）；盘根部署 rawRef 防护规整（resolve 尾分隔符双写致恒误拒）；classifyMiss 时钟回拨守卫（负差值不再误标 compress-repay）；decompress-audit 非法 t 防护；daily-snapshot 锁状态区分 ENOENT/半截；README 手动 patch 指导补 auto:false（双压缩竞态根因，12-08 事故）；已知边界新登记：POSIX 下 0 字节陈旧锁自愈的理论竞态（触发极难，Windows EBUSY 天然免疫）。
 - 本补丁是稳定性加固候选，不代表已通过 DSH Desktop 真机崩溃验收；完整 `npm test` 仍需在依赖完整的环境执行。
 
 ## v0.10.1（2026-12-05）

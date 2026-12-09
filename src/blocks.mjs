@@ -58,9 +58,13 @@ export class BlocksManager {
     // blockId 白名单同一防线家族）
     // v0.10.2 复审 P3-6：Windows 路径大小写不敏感（盘符/目录大小写漂移）——大小写敏感
     // 比较会误拒合法 rawRef；POSIX 保持大小写敏感语义不变
+    // 复审 R5（片3b P3-3）：盘根部署规整——resolve('E:\') 已含尾分隔符，再拼 sep 得
+    // 'E:\\'（双反斜杠），startsWith 恒 false 误拒全部合法 rawRef；尾部 sep 归一后盘根/嵌套两态皆正确
     const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const base = resolve(this.dir);
+    const prefix = base.endsWith(sep) ? base : base + sep;
     const resolved = resolve(path);
-    if (!norm(resolved).startsWith(norm(resolve(this.dir) + sep))) {
+    if (!norm(resolved).startsWith(norm(prefix))) {
       throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(rawRef).slice(0, 80)}`);
     }
     if (!existsSync(path)) {

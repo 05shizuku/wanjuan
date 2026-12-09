@@ -121,8 +121,14 @@ export class Compressor {
       // 文件（fold 指向的块必须可达——断电保护不因清理而自伤），半途态降级登记，
       // 残留由孤儿对账兜底。
       if (!this.ledger.blocks.has(blockId)) {
-        this.blocks.deleteRaw(blockId);
-        this.blocks.deleteBlockMeta(blockId);
+        try {
+          this.blocks.deleteRaw(blockId);
+          this.blocks.deleteBlockMeta(blockId);
+        } catch {
+          // 复审 R7（片1 P3⑤）：清理失败（Windows 文件占用等）不得吞原始错误——
+          // throw err 必达调用方；残留 raw/meta 由 wj_reconcile 孤儿对账兜底
+          this.ledger.degrade('compress-cleanup-fail');
+        }
       } else {
         this.ledger.degrade('compress-fold-kept');
       }

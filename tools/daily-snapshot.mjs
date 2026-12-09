@@ -166,7 +166,12 @@ try {
   const lk = JSON.parse(readFileSync(join(dir, 'wanjuan.lock'), 'utf8'));
   const ageMin = Math.round((Date.now() - (lk.at || 0)) / 60000);
   console.log(`  wanjuan.lock: ✓ 持锁 pid=${lk.pid} boot=${lk.boot}（${ageMin} 分钟前获取）——根锁在岗，第二实例将只读`);
-} catch { console.log('  wanjuan.lock: ✗ 无（无实例持锁，或 v0.8.0-phase1 未部署到运行实例）'); }
+} catch (e) {
+  // v0.10.2 复审 R5（片3b P3-6）：区分「无锁文件」与「半截/损坏」——后者按「无实例持锁」
+  // 报告会误导排查（与 report.mjs C-P2-3 的区分口径对齐）
+  if (e?.code === 'ENOENT') console.log('  wanjuan.lock: ✗ 无（无实例持锁，或 v0.8.0-phase1 未部署到运行实例）');
+  else console.log(`  wanjuan.lock: ⚠️ 存在但不可读（疑似半截/损坏）：${e?.message ?? e}——按「宁可只读」排查`);
+}
 let calibSessions = 0;
 if (existsSync(join(dir, 'calib.json'))) calibSessions += 1; // owner 收编形态：根目录即会话目录
 if (existsSync(sessDir)) {

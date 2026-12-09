@@ -78,6 +78,11 @@ export class LockManager {
       }
       // 锁已存在：读持有者（半截文件先等再读）
       const holder = this._readHolder();
+      if (holder === 'missing') {
+        // v0.10.2 复审 R5（片3b P2-1）：锁恰被持有者正常释放——回外层重试 'wx' 创建
+        _sleep(30);
+        continue;
+      }
       if (holder === 'unreadable') {
         // R15-P2-7：0 字节陈旧空锁自愈——create→write 是毫秒级两步，存活超过宽限窗的
         // 空锁不可能是「正在写入的半截」，必为 create 后崩溃/写失败遗留。按陈旧垃圾
@@ -121,7 +126,11 @@ export class LockManager {
       try {
         const j = JSON.parse(readFileSync(this.path, 'utf8'));
         return (j && typeof j.pid === 'number') ? j : null; // 可读但形状不对：视为陈旧垃圾（无持有者）
-      } catch {
+      } catch (e) {
+        // v0.10.2 复审 R5（片3b P2-1）：ENOENT = 持有者恰在本实例「EEXIST 报错→读锁」竞态窗内
+        // 正常 release 删锁——回外层重试 'wx' 创建即可，不当半截锁空耗 3×200ms 后误判
+        // 'unreadable' 降级只读（双实例启停竞态的无谓只读路径）
+        if (e && e.code === 'ENOENT') return 'missing';
         _sleep(this.readRetryMs); // 半截：等写入方写完再读
       }
     }

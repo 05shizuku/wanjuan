@@ -34,7 +34,24 @@ export class Estimator {
       this._degrade('unknown-model');
       return { window: UNKNOWN_WINDOW, output: UNKNOWN_OUTPUT, khatPrior: 1.0 };
     }
-    return p[model];
+    const info = p[model];
+    // 复审 R7（片3a P2）：models 表条目形状/域校验——与 calib 条目的 R-P2-1 双查对称。
+    // khatPrior 非有限/≤0（手编 models.json/外部污染）时 getKhat 兜底直返未校验先验 →
+    // estFinal 非正/NaN → gate NaN 落 'silent'（fail-open）水位永不触发且零 degrade；
+    // 各字段独立兜底，保留合法部分
+    const okWin = Number.isFinite(info.window) && info.window > 0;
+    const okOut = Number.isFinite(info.output) && info.output > 0;
+    const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior > 0);
+    if (!okWin || !okOut || !okPrior) {
+      this._warn(`模型条目非法（${provider}/${model}）: window=${info.window} output=${info.output} khatPrior=${info.khatPrior}——非法字段按兜底值降级`);
+      this._degrade('bad-model-entry');
+      return {
+        window: okWin ? info.window : UNKNOWN_WINDOW,
+        output: okOut ? info.output : UNKNOWN_OUTPUT,
+        khatPrior: okPrior ? info.khatPrior : 1.0,
+      };
+    }
+    return info;
   }
 
   _key(provider, model) {
@@ -163,11 +180,14 @@ export class Estimator {
       const isHistory = m.history === true;
 
       if (cls === 'sys' && isHistory) {
-        if (countedHistory.has('history_sys')) continue;
+        // 复审 R7（片3a P3）：零值条目不消耗唯一槽位——旧写法先 add 后计数，首条 tok=0
+        // 的 history sys 会把后续真实条目全部 continue 掉（系统性低估，偏晚折叠危险方向）；
+        // 当前 src/ 无 history:true 生产者（休眠路径），逻辑缺陷闭环
+        if (countedHistory.has('history_sys') || tok === 0) continue;
         countedHistory.add('history_sys');
         counts.history_sys += tok;
       } else if (cls === 'dev' && isHistory) {
-        if (countedHistory.has('history_dev')) continue;
+        if (countedHistory.has('history_dev') || tok === 0) continue;
         countedHistory.add('history_dev');
         counts.history_dev += tok;
       } else if (CLS_KEYS.includes(cls)) {

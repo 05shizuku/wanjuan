@@ -28,7 +28,11 @@ export function classifyMiss({ usage, est, divergeAt = null, baseline = 0, conte
   if (context.modelChanged) return 'switch-model'; // provider/model 与上一条不同
   if (context.rewriteObserved) return 'rewrite'; // 本 turn 账本发生过 mut 突变吸收
   const nowT = context.nowT ?? Date.now();
-  if (context.recentFoldAt && nowT - context.recentFoldAt < 120_000) return 'compress-repay'; // 折叠后首请求的一次性重付
+  // 复审 R5（片3b P3-4）：时钟回拨守卫——nowT < recentFoldAt（回拨）时差值为负，
+  // 旧写法负值恒过 <120s 检查把正常请求误标 compress-repay（abort 分支的 gap>0
+  // 守卫 R2-P3-3 的对称防护）；负差值（回拨）不满足「折叠后首请求」语义
+  const sinceFold = context.recentFoldAt !== undefined && context.recentFoldAt !== null ? nowT - context.recentFoldAt : Infinity;
+  if (sinceFold >= 0 && sinceFold < 120_000) return 'compress-repay'; // 折叠后首请求的一次性重付
   // —— 启发式（中置信）——
   const gap = context.prevT && nowT > context.prevT ? nowT - context.prevT : 0;
   if (context.prevT && gap > (context.cacheTtlSuspectMs ?? 600_000)) {

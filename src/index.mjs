@@ -52,6 +52,9 @@ export function createWanjuan({
   const store = new Store({ dir, segBytes, readOnly });
   const ledger = new Ledger({ store, compactionThreshold });
   const estimator = new Estimator({ models });
+  // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
+  // 调用方补设，绕过 dsh 直接装配时只读落盘契约会被破坏
+  if (readOnly) estimator.readOnly = true;
   const diagnoser = new Diagnoser({ dir, readOnly });
   const blocks = new BlocksManager({ store });
   const compressor = new Compressor({ ledger, blocks });

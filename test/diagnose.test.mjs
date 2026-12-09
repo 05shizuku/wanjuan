@@ -23,6 +23,22 @@ test('classifyMiss：missTok=0 → new', () => {
   assert.equal(classifyMiss({ usage: { input_tokens: 100, cached: 100 }, est: {} }), 'new');
 });
 
+test('classifyMiss：时钟回拨（nowT < recentFoldAt）不误标 compress-repay（R5 P3-4）', () => {
+  const usage = { input_tokens: 5000, cached: 100 };
+  // recentFoldAt 在「未来」（时钟回拨后折叠打点晚于当前时刻）：负差值不得恒过 <120s 检查
+  assert.equal(
+    classifyMiss({ usage, est: {}, context: { recentFoldAt: Date.now() + 60_000 } }),
+    'unattributed',
+    '回拨场景（负差值）不应误标 compress-repay'
+  );
+  // 正常窗口内（折叠后 60s）仍正确归类
+  assert.equal(
+    classifyMiss({ usage, est: {}, context: { recentFoldAt: Date.now() - 60_000 } }),
+    'compress-repay',
+    '正常折叠后窗口仍归类 compress-repay'
+  );
+});
+
 test('record：写入文件，可读回', () => {
   const { d, cleanup } = fresh();
   try {

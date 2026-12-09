@@ -68,6 +68,9 @@ export class Store {
       return value;
     }
     if (depth >= 32) return '[depth-limit]';
+    // 复审 R7（片1 P3①）：Date 对齐 JSON.stringify 语义（ISO 串）——Object.keys(Date)=[]
+    // 会把它消毒成 {}，与盘上首试路径的 ISO 串表示分叉
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : '[invalid-date]';
     if (seen.has(value)) return '[circular]';
     seen.add(value);
     // 复审 R3（分片 A 探针实证）：回溯时解除标记（DFS 染色法）——同一非循环对象被两个
@@ -105,15 +108,20 @@ export class Store {
         // 复审 R3（分片 A 探针实证）：骨架字段显式字符串化——k/id 本身含 BigInt 时
         // 骨架的 JSON.stringify 会二次抛错冒泡出 append，兜底自身不得有洞；
         // R4（收口审核）：String 外再包 try/catch——病态 k/id（get-trap proxy 等读取即抛）
-        // 不得从兜底冒泡（String(Symbol) 走 ToString 特例返回 'Symbol(s)'，安全）
-        const str = (v) => {
-          try { return v === undefined || v === null ? v : String(v); } catch { return '[unstringifiable]'; }
+        // 不得从兜底冒泡（String(Symbol) 走 ToString 特例返回 'Symbol(s)'，安全）；
+        // R7（片1 P2-1 实测复现）：属性求值本身（ev 是 get+ownKeys 双抛 Proxy）也须在
+        // try 内——求值发生在 str 调用之外则 catch 形同虚设，thunk 化彻底闭环
+        const str = (thunk) => {
+          try {
+            const v = thunk();
+            return v === undefined || v === null ? v : String(v);
+          } catch { return '[unstringifiable]'; }
         };
         clean = {
-          k: str(ev?.k),
-          id: str(ev?.id),
+          k: str(() => ev?.k),
+          id: str(() => ev?.id),
           degraded: 'unserializable-event',
-          note: str(e2?.message ?? e2),
+          note: str(() => e2?.message ?? e2),
         };
         line = JSON.stringify(clean) + '\n';
       }
