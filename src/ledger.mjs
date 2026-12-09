@@ -176,9 +176,10 @@ export class Ledger {
     const ev = { k: 'msg', id, at, bytes, tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen };
     if (content !== undefined) ev.content = content;
     if (seq !== undefined) ev.seq = seq;  // M3.5：宿主会话日志序号，用于 compactRegion 区间映射
-    this.store.append(ev);
-    this._apply(ev);
-    return ev;
+    // v0.10.2 复审 P2-2：_apply 消费 append 返回值——消毒路径下是可序列化副本（内存/盘一致）
+    const stored = this.store.append(ev);
+    this._apply(stored);
+    return stored;
   }
 
   recordMut({ id, at = Date.now(), bytes, content, tok }) {
@@ -189,9 +190,9 @@ export class Ledger {
     if (m.status !== 'active') throw new InvariantError('归属唯一', `mut 目标消息 ${id} 状态为 ${m.status}（非 active），拒绝突变`);
     // v0.9.0-m5.8 复审 R2-P3-4：与 recordMsg 对称钳制——mut 的 tok 非数值/负值不再直通落盘
     const ev = { k: 'mut', id, at, bytes, content, ...(tok !== undefined ? { tok: Number.isFinite(tok) && tok >= 0 ? tok : 0 } : {}) };
-    this.store.append(ev);
-    this._apply(ev);
-    return ev;
+    const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+    this._apply(stored);
+    return stored;
   }
 
   recordFold({ block, ids, range, srcTok, sumTok, tier, rawRef, note, atRange, seqSpan, stubs }) {
@@ -228,13 +229,20 @@ export class Ledger {
         ...(seqSpan ? { seqSpan } : {}),
         ...(Array.isArray(stubs) && stubs.length > 0 ? { stubs } : {}),
         ...(note ? { note } : {}), ...(atRange ? { atRange } : {}) };
-      this.store.append(ev);
-      this._apply(ev);
+      const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+      this._apply(stored);
       this.pendingCompress = null;
-      return ev;
+      return stored;
     }
 
     // 旧语义：id 字典序区间
+    // v0.10.2 复审：range 形状前置校验——ids/range 皆缺或 range 非 [string,string] 时，
+    // 裸解构抛 TypeError（"range is not iterable"/undefined 解构），模型无从下手；
+    // 与 compress.mjs 入口校验、ids 路径校验同契约（InvariantError 语义自洽）。
+    if (!Array.isArray(range) || range.length !== 2
+      || typeof range[0] !== 'string' || typeof range[1] !== 'string') {
+      throw new InvariantError('参数完备', `fold ${block} 的 range 非法（须为 [startId, endId] 字符串二元组）`);
+    }
     const [start, end] = range;
     let found = 0;
     for (const [id, m] of this.messages) {
@@ -247,10 +255,10 @@ export class Ledger {
     if (found === 0) throw new InvariantError('归属唯一', `区间 ${range} 内无消息`);
     const ev = { k: 'fold', block, range, srcTok, sumTok, tier, rawRef,
       ...(note ? { note } : {}), ...(atRange ? { atRange } : {}) };
-    this.store.append(ev);
-    this._apply(ev);
+    const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+    this._apply(stored);
     this.pendingCompress = null;
-    return ev;
+    return stored;
   }
 
   recordUnfold({ block, why }) {
@@ -265,9 +273,9 @@ export class Ledger {
       throw new InvariantError('原文可达', `块 ${block} 是晋升虚拟父块（无独立原文区间），不可 unfold；请 unfold 其叶子块`);
     }
     const ev = { k: 'unfold', block, why };
-    this.store.append(ev);
-    this._apply(ev);
-    return ev;
+    const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+    this._apply(stored);
+    return stored;
   }
 
   recordEvict({ ids, why }) {
@@ -279,9 +287,9 @@ export class Ledger {
       throw new InvariantError('归属唯一', `evict ids 非法（须为非空字符串数组）`);
     }
     const ev = { k: 'evict', ids, why };
-    this.store.append(ev);
-    this._apply(ev);
-    return ev;
+    const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+    this._apply(stored);
+    return stored;
   }
 
   recordPromote({ parent, children, srcTok, sumTok, tier }) {
@@ -305,9 +313,9 @@ export class Ledger {
 
     const ev = { k: 'promote', parent, children, srcTok, sumTok, tier,
       ...(atRange ? { atRange } : {}) };
-    this.store.append(ev);
-    this._apply(ev);
-    return ev;
+    const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
+    this._apply(stored);
+    return stored;
   }
 
   // M4.1：等价极简事件流 = 活跃 msg（原序）+ 全部 fold（重建块）+ 全部 promote（重建层级）。
@@ -384,7 +392,10 @@ export class Ledger {
 
   assertInvariants() {
     const activeTok = this.getActiveMessages().reduce((s, m) => s + (m.tok ?? 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：stub 无 tok，防 NaN
-    const leafTok = this.getLeafBlocks().reduce((s, b) => s + b.srcTok, 0);
+    // v0.10.2 复审：块级 srcTok 同款防御——旧卷/手写账本的 fold 事件缺 srcTok（undefined）时，
+    // reduce 一旦混入即 NaN，activeTok+leafTok=NaN 把整个不变式报告污染成 NaN；
+    // 复审 R2 硬化：Number.isFinite 连 NaN/字符串一并拦截（?? 0 只防 undefined/null）
+    const leafTok = this.getLeafBlocks().reduce((s, b) => s + (Number.isFinite(b.srcTok) ? b.srcTok : 0), 0);
     const totalTok = activeTok + leafTok;
 
     for (const [id, m] of this.messages) {

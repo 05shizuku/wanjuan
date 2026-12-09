@@ -104,7 +104,13 @@ if (existsSync(join(dir, 'sessions'))) { // v0.9.0-m5.6（复审 C-P1-2）：缺
 }
 for (const { label, f } of reqFiles) {
   try {
-    const rs = readFileSync(f, 'utf8').split('\n').filter((l) => l.trim()).map((x) => JSON.parse(x)).filter((r) => r.baseline !== undefined);
+    // v0.10.2 复审 P3-2：逐行跳坏行（对齐 C-P2-5 家族）——裸 .map(JSON.parse) 一条坏行
+    // 就把整会话水位段炸成「读取失败」
+    const rs = [];
+    for (const x of readFileSync(f, 'utf8').split('\n')) {
+      if (!x.trim()) continue;
+      try { const r = JSON.parse(x); if (r && r.baseline !== undefined) rs.push(r); } catch {}
+    }
     if (rs.length === 0) continue;
     const last = rs[rs.length - 1];
     const book = (last.estBy || 0) + (last.baseline || 0);

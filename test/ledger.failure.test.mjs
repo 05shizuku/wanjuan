@@ -131,3 +131,34 @@ test('orphan-mut：目标不存在的突变重放可见（v0.9.0-m5.9，模型�
     assert.equal(l.messages.has('ghost'), false, '不物化幽灵消息');
   } finally { cleanup(); }
 });
+
+// ===== v0.10.2 复审回归钉（修复 #3 range 校验 + #1 NaN 防御） =====
+
+test('recordFold：畸形 range 前置拦截（复审 #3，InvariantError 语义自洽，坏事件不落盘）', () => {
+  const { store, cleanup } = fresh();
+  try {
+    const l = new Ledger({ store });
+    for (const bad of [null, undefined, 'x', ['m1'], ['m1', 'm2', 'm3'], [1, 2], {}]) {
+      assert.throws(
+        () => l.recordFold({ block: 'bx', range: bad, srcTok: 1, sumTok: 1, tier: 1, rawRef: 'r' }),
+        (e) => e instanceof InvariantError && e.invariant === '参数完备',
+        `range=${JSON.stringify(bad) ?? String(bad)} 应抛参数完备`
+      );
+    }
+    // 校验在 append 前：账本零坏事件
+    assert.equal(store.replay().events.length, 0);
+  } finally { cleanup(); }
+});
+
+test('assertInvariants：旧卷 fold 缺 srcTok 时 totalTok 有限（复审 #1/#7 NaN 防御）', () => {
+  const { store, cleanup } = fresh();
+  try {
+    // 模拟旧版本/手写账本：fold 事件无 srcTok 轴
+    store.append({ k: 'msg', id: 'm1', at: 1, tok: 10 });
+    store.append({ k: 'fold', block: 'b1', range: ['m1', 'm1'], tier: 1, rawRef: 'r1' });
+    const l = new Ledger({ store });
+    const inv = l.assertInvariants();
+    assert.ok(Number.isFinite(inv.totalTok), `totalTok 应有限，实际 ${inv.totalTok}`);
+    assert.equal(inv.totalTok, 0, '缺失 srcTok 按 0 计（leafTok=0 + activeTok=0）');
+  } finally { cleanup(); }
+});

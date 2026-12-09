@@ -56,8 +56,11 @@ export class BlocksManager {
     // R15-P3-3：rawRef 越界防护——rawRef 来自账本事件（压缩器写入，可信），但手编/损坏
     // 账本可携带 ../ 指向数据目录之外；解析结果必须落在数据目录内（与 decompress 的
     // blockId 白名单同一防线家族）
+    // v0.10.2 复审 P3-6：Windows 路径大小写不敏感（盘符/目录大小写漂移）——大小写敏感
+    // 比较会误拒合法 rawRef；POSIX 保持大小写敏感语义不变
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
     const resolved = resolve(path);
-    if (!resolved.startsWith(resolve(this.dir) + sep)) {
+    if (!norm(resolved).startsWith(norm(resolve(this.dir) + sep))) {
       throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(rawRef).slice(0, 80)}`);
     }
     if (!existsSync(path)) {

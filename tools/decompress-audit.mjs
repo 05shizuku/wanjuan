@@ -28,7 +28,9 @@ function listSessionDirs(base) {
 function analyzeSession(sdir) {
   let events = [];
   try {
-    const store = new Store({ dir: sdir });
+    // v0.10.2 复审 P3-3①：readOnly——只读诊断不得对被审目录有写副作用
+    //（Store 构造期 tmp 清扫会 unlink >1h 的 *.tmp，违反 C-P0-1 只读契约家族）
+    const store = new Store({ dir: sdir, readOnly: true });
     events = store.replay().events;
   } catch (e) {
     return { sdir, error: e.message, unfolds: [], bigRequests: [] };
@@ -75,7 +77,7 @@ for (const sdir of sessions) {
   if (r.unfolds.length === 0 && r.bigRequests.length === 0) continue;
 
   console.log(`[SESSION] ${sdir}`);
-  console.log(`   unfold 次数（= decompress context 调用次数）：${r.unfolds.length}`);
+  console.log(`   unfold 事件数（v0.10.1 起 decompress 只读不落 unfold，现仅反映 wj_unfold 修复路径）：${r.unfolds.length}`);
   for (const u of r.unfolds) {
     console.log(`     - 块 ${u.block}，why=${u.why}，近似时间 ${u.approxAt ? new Date(u.approxAt).toISOString() : '未知'}`);
   }

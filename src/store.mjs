@@ -55,10 +55,70 @@ export class Store {
     this._segSize = 0; // 新卷
   }
 
+  // v0.10.2 复审 P2-2：宿主边界序列化消毒——content 含 BigInt/循环引用/函数时
+  // JSON.stringify 抛 TypeError → 事件链 catch 兜住不崩宿主，但消息永久不入账（水位低估
+  // + 同 id 重投每轮重复 warn）。与 tokenizer.mjs「不能假设宿主消息可序列化」同族防御：
+  // 首试原样序列化（热路径零开销），抛错才递归消毒重试（BigInt→字符串、循环引用断链、
+  // 深度封顶、函数/symbol 占位），消毒副本返回给 _apply——内存态与盘上逐字节一致，
+  // compact 重序列化不再二次炸。终极兜底降级为骨架事件，事件永不陪葬。
+  _sanitize(value, depth = 0, seen = new WeakSet()) {
+    if (value === null || typeof value !== 'object') {
+      if (typeof value === 'bigint') return `${value}n`;
+      if (typeof value === 'function' || typeof value === 'symbol') return `[${typeof value}]`;
+      return value;
+    }
+    if (depth >= 32) return '[depth-limit]';
+    if (seen.has(value)) return '[circular]';
+    seen.add(value);
+    // 复审 R3（分片 A 探针实证）：回溯时解除标记（DFS 染色法）——同一非循环对象被两个
+    // 父引用共享（DAG）时第二处不再误标 [circular]，真循环（A→B→A）仍被 seen 命中截断
+    try {
+      if (Array.isArray(value)) {
+        const out = new Array(value.length);
+        for (let i = 0; i < value.length; i++) out[i] = this._sanitize(value[i], depth + 1, seen);
+        return out;
+      }
+      const out = {};
+      for (const k of Object.keys(value)) {
+        let v;
+        try { v = value[k]; } catch { out[k] = '[unreadable]'; continue; }
+        out[k] = this._sanitize(v, depth + 1, seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+
   append(ev) {
     // v0.8.0 根锁：只读实例拒绝写入（loud——上层 catch 会记日志，账本保持装载态快照）
     if (this.readOnly) throw new Error('wanjuan: 只读实例拒绝写入（根目录锁被其他进程持有）');
-    const line = JSON.stringify(ev) + '\n';
+    let clean = ev;
+    let line;
+    try {
+      line = JSON.stringify(ev) + '\n';
+    } catch (e) {
+      try {
+        clean = this._sanitize(ev);
+        line = JSON.stringify(clean) + '\n';
+      } catch (e2) {
+        // 复审 R3（分片 A 探针实证）：骨架字段显式字符串化——k/id 本身含 BigInt 时
+        // 骨架的 JSON.stringify 会二次抛错冒泡出 append，兜底自身不得有洞；
+        // R4（收口审核）：String 外再包 try/catch——病态 k/id（get-trap proxy 等读取即抛）
+        // 不得从兜底冒泡（String(Symbol) 走 ToString 特例返回 'Symbol(s)'，安全）
+        const str = (v) => {
+          try { return v === undefined || v === null ? v : String(v); } catch { return '[unstringifiable]'; }
+        };
+        clean = {
+          k: str(ev?.k),
+          id: str(ev?.id),
+          degraded: 'unserializable-event',
+          note: str(e2?.message ?? e2),
+        };
+        line = JSON.stringify(clean) + '\n';
+      }
+      this.onWarn(`事件 k=${ev?.k ?? '?'}（id=${ev?.id ?? '?'}）含不可序列化值（${e?.message ?? e}），已消毒降级入账`);
+    }
     this._rotateIfNeeded(Buffer.byteLength(line));
     // v0.6.14：崩溃半行隔离——强杀可能留下无换行符的半行 JSON，若直接追加，
     // 新事件会与半行拼成一行，一坏坏俩。首次追加时检查文件尾字节，非 \n 先补一个，
@@ -83,7 +143,7 @@ export class Store {
     appendFileSync(this._currentSegPath(), line, 'utf8');
     if (this._segSize === undefined) this._segSize = 0;
     this._segSize += Buffer.byteLength(line);
-    return ev;
+    return clean; // v0.10.2 复审 P2-2：正常路径 === ev；消毒路径返回可序列化副本（内存/盘一致）
   }
 
   // 坏行跳过不拖垮账本；首次发现坏行 warn 一次，让运维知道

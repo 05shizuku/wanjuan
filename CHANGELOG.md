@@ -3,10 +3,17 @@
 > 完整提交级历史见 `git log`；本文件按里程碑归纳用户可感知的变化。
 > 版本号规则：v0.x.y——x=里程碑族，y=批号；m5.N = M5 收尾的第 N 刀。
 
-## v0.10.2（稳定性补丁候选，2026-12-09）
+## v0.10.2（稳定性补丁候选，2026-12-09；12-10 复审轮加固）
 
 - **Tokenizer 宿主边界防崩溃**：tool-call arguments 遇到循环引用、BigInt 或其他不可 JSON 序列化值时，安全降级为字符串，不再让 token 估算异常向 turn/end 事件链传播。
-- 新增 2 个 hostile-arguments 回归测试；原有 tokenizer 并存字段修复、锁所有权保护、只读账本保护均保留。
+- **账本写入序列化消毒（复审 P2-2）**：消息 content 含 BigInt/循环引用时 `store.append` 首试原样序列化、抛错才递归消毒重试（BigInt→字符串/循环引用断链/深度封顶），消息不再永久不入账；消毒副本同步 `_apply`，内存态与盘上逐字节一致，compact 重序列化不再二次炸。
+- **桥接成功回调防翻转（复审 P2-1）**：宿主 compactRegion 返回不可序列化对象时，成功日志的 stringify 异常不再落入失败分支——状态不再由 ok 翻转为 failed+30min 冷却（运行时实证钉）。
+- **桥接状态收敛（复审 P3-4）**：compaction 服务缺失时 emergency 折叠已标的 pending 收敛为 failed（30min 冷却后可重试），不再永恒 pending 产僵尸噪音。
+- **recordFold 畸形 range 前置拦截（复审 #3）**：非 [string,string] 二元组抛 `InvariantError('参数完备')`，坏事件不落盘；assertInvariants/月报块级 srcTok/sumTok 用 Number.isFinite 硬化防 NaN（复审 #1/#2/#7）。
+- **突变吸收失败 loud（复审 #4）**：store 只读等场景下 mut 写入失败记 warn，不再静默丢突变；4 处 `(map ?? new Map()).set()` 写入即弃陷阱写法清除（复审 #5）。
+- **打磨项**：删除 `plugin._bridgeStatus` 死槽（复审 P3-1）；wj_reconcile 对 promote 虚拟父块静默跳过（P3-5）；rawRef 越界防护 Windows 大小写不敏感（P3-6）；full-audit 水位段逐行跳坏行（P3-2）；decompress-audit 改 readOnly Store + unfold 口径措辞更新（P3-3）。
+- 新增 9 个回归钉（序列化消毒/DAG 展开/骨架免疫/畸形 range/NaN 防御/mut loud/桥接防翻转/服务缺失收敛）；测试 301 → 310 全绿。
+- **第三轮复审收口（分片审核）**：_sanitize 补 DFS 染色回溯（DAG 共享对象不再误标 [circular]）；终极兜底骨架 k/id 显式字符串化 + try/catch 免疫（BigInt/病态 k/id 不再二次抛错冒泡，String(Symbol) 特例经探针证实安全）；清 _bridgeStatus 陈旧注释与测试别名死写。
 - 本补丁是稳定性加固候选，不代表已通过 DSH Desktop 真机崩溃验收；完整 `npm test` 仍需在依赖完整的环境执行。
 
 ## v0.10.1（2026-12-05）

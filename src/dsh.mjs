@@ -86,7 +86,11 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null) {
         wj.ledger.recordMut({ id, at: at ?? Date.now(), bytes: Buffer.byteLength(newC), content: message.content, tok: estimateTok(message.content) });
         if (plugin && sid) plugin._mutObservedAt?.set(sid, Date.now()); // v0.9.0-m5.7：突变观测打点（rewrite 归因信号）
         return;
-      } catch {}
+      } catch (e) {
+        // v0.10.2 复审：突变吸收失败不再静默——吞错后走 recordMsg 对已存在 id 是 no-op，
+        // 突变内容就此丢失且零信号（只读实例 store.append 抛错是常态路径）。loud 一次。
+        try { plugin?.pushLog?.('warn', `宿主突变吸收失败（消息 ${id}）：${e?.message ?? e}`); } catch {}
+      }
     }
   }
   wj.ledger.recordMsg({
@@ -411,6 +415,9 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
     let bridged = 0;
     const recT0 = Date.now();
     for (const b of wj.ledger.listBlocks()) {
+      // v0.10.2 复审 P3-5：promote 虚拟父块本无锚（无 ids/seqSpan，range=null）——
+      // 「无 seq 锚」输出是纯噪音（父块内容经叶子块可达），静默跳过
+      if (b.range == null && !Array.isArray(b.ids)) continue;
       const span = spanByIdx.get(b.id) ?? (Array.isArray(b.seqSpan) && Number.isFinite(b.seqSpan[0]) && Number.isFinite(b.seqSpan[1]) ? [b.seqSpan[0], b.seqSpan[1]] : null);
       if (!span) { out.push(`${b.id}: 跳过（无 seq 锚，宿主无法定位区间）`); continue; }
       const [start, end] = span;
@@ -458,7 +465,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       const p = this.tryHostCompaction(hostSession, start, end, b.id, entrySid); // v0.7.5 P1-1：快照
       if (p) await p;
       // v0.6.21 P0：读 srec.bridgeStatus（markBridge 原地修改该记录）——
-      // this._bridgeStatus 在 await 期间可能已被其他会话的事件切换覆盖
+      // 全局单槽在 await 期间可能已被其他会话的事件切换覆盖（v0.10.2 复审 P3-1：
+      // 旧全局槽 plugin._bridgeStatus 死代码已删，状态唯一事实源是会话记录）
       const st = srec.bridgeStatus?.[b.id]?.status ?? '未知';
       const err = srec.bridgeStatus?.[b.id]?.error;
       // v0.6.25：截断放宽到 300，宿主拒绝原因（如 context length exceeded 的具体数值）可直接定位
@@ -896,7 +904,9 @@ export function apply(ctx, config = {}) {
     // v0.6.31：记录最近真实 input——它是水位的正确分子（天然含 system/tools/挂载前历史），
     // turn/end 水位判定时优先于 k̂ 预测值使用
     if (sessionId && u.input > 0) {
-      (plugin._lastRealInput ?? new Map()).set(sessionId, { input: u.input, t: Date.now() });
+      // v0.10.2 复审：去掉 `?? new Map()` 写入即弃陷阱写法（R15-P2-1 同范式）——
+      // 构造函数恒初始化，兜底分支创建的临时 Map会让 set 落空且无任何信号
+      plugin._lastRealInput.set(sessionId, { input: u.input, t: Date.now() });
     }
   };
 
@@ -1079,6 +1089,10 @@ export function apply(ctx, config = {}) {
           _compactUnavailableWarned = true;
           plugin.pushLog('warn', 'M3.5：宿主 compaction 服务不可用（inject 后仍取不到实现），真实上下文暂不会收缩');
         }
+        // v0.10.2 复审 P3-4：服务缺失时把自动折叠已标的 pending 收敛为 failed——否则块永恒
+        // pending，每轮补桥产「僵尸」日志噪音、host-bridge.json 永不收敛（审核运行时实证）。
+        // 用 failed（30min 冷却）而非 skip 终态：服务恢复后补桥仍可自动重试。
+        if (blockId && sid) markBridge(sid, blockId, 'failed', 'bridge-unavailable: 宿主 compaction 服务缺失，待服务恢复后补桥重试');
         return null;
       }
       // 返回 promise 供手动路径 await：宿主 compactRegion 硬编码 whole-surface 稳定性，
@@ -1230,7 +1244,14 @@ export function apply(ctx, config = {}) {
         .then((res) => {
           clearTimeout(bridgeTimer);
           markBridge(sid, blockId, 'ok');
-          plugin.pushLog('log', `M3.5：宿主原生压缩完成（seq ${effStart}→${usedEnd}）${res ? JSON.stringify(res).slice(0, 120) : ''}`);
+          // v0.10.2 复审 P2-1：宿主返回值不可序列化（循环引用/BigInt）时 stringify 抛错会
+          // 落入下方 .catch 被当作桥接失败——成功被翻转为 failed+30min 冷却（运行时实证）。
+          // 日志详情降级，绝不影响 ok 状态落账。
+          let detail = '';
+          if (res !== undefined && res !== null) {
+            try { detail = JSON.stringify(res).slice(0, 120); } catch { detail = '[unserializable-result]'; }
+          }
+          plugin.pushLog('log', `M3.5：宿主原生压缩完成（seq ${effStart}→${usedEnd}）${detail}`);
         })
         .catch(async (err) => {
           clearTimeout(bridgeTimer);
@@ -1317,7 +1338,8 @@ export function apply(ctx, config = {}) {
       if (plugin._currentSessionId !== sessionId) {
         // 多会话：切换当前会话，桥接状态随会话切换（每会话独立 host-bridge.json）
         plugin._currentSessionId = sessionId;
-        plugin._bridgeStatus = plugin.getOrCreate(sessionId).bridgeStatus ?? {};
+        // v0.10.2 复审 P3-1：删除 plugin._bridgeStatus 死写入——补桥路径已改读
+        // srec.bridgeStatus（v0.6.21 P0），该全局槽自此后全库零读取
       }
       // v0.8.0-phase1a（第三轮 P0）：早退下移——会话跟踪（纯内存，无持久化写入）先行，
       // 只读实例的读类工具路由保持正确（_currentSessionId/_hostSessions 不再被闸死）；
@@ -1441,7 +1463,7 @@ export function apply(ctx, config = {}) {
         // v0.7.5 P2-3：探针异常不再静默——30 分钟节流日志（停摆可见）
         const lastErrT = plugin._lastDivergeLog?.get('fp-err') ?? 0;
         if (Date.now() - lastErrT > 30 * 60 * 1000) {
-          (plugin._lastDivergeLog ?? new Map()).set('fp-err', Date.now());
+          plugin._lastDivergeLog.set('fp-err', Date.now()); // v0.10.2 复审：同 R15-P2-1，去写入即弃兜底写法
           plugin.pushLog('warn', `指纹探针异常（30 分钟节流）：${e.message}`);
         }
         }
@@ -1520,7 +1542,7 @@ export function apply(ctx, config = {}) {
               // 节流：钉死会话每个 turn 都背离，10 分钟内不重复打，防淹没日志环
               const lastDivergeT = plugin._lastDivergeLog?.get(sessionId) ?? 0;
               if (Date.now() - lastDivergeT > 10 * 60 * 1000) {
-                (plugin._lastDivergeLog ?? new Map()).set(sessionId, Date.now());
+                plugin._lastDivergeLog.set(sessionId, Date.now()); // v0.10.2 复审：去写入即弃兜底写法
                 plugin.pushLog('log', `[水位] 账面 ${(usageRatio * 100).toFixed(1)}% vs 真实 ${(realRatio * 100).toFixed(1)}%（背离 >20%，以真实为准——k̂ 受结构性缺口影响）`);
               }
             }
@@ -1647,7 +1669,7 @@ export function apply(ctx, config = {}) {
             if (!(realNow && Date.now() - realNow.t < 30 * 60 * 1000 && Number.isFinite(realNow.input) && realNow.input > 0)) {
               const lastT = plugin._lastDivergeLog?.get(sessionId + '|nn') ?? 0;
               if (Date.now() - lastT > 30 * 60 * 1000) {
-                (plugin._lastDivergeLog ?? new Map()).set(sessionId + '|nn', Date.now());
+                plugin._lastDivergeLog.set(sessionId + '|nn', Date.now()); // v0.10.2 复审：去写入即弃兜底写法
                 plugin.pushLog('log', '[nudge] 无新鲜真实观测，按账面水位产出（诊断）');
               }
             }

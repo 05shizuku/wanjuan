@@ -902,8 +902,10 @@ test('v0.6.4：turn/end 自动补桥——不与折叠桥接重复、限流、�
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     assert.equal(calls, 2, '分批折叠 → 每批一次桥接（串行链共 2 次）');
-    assert.equal(ctx._wj._bridgeStatus.b1.status, 'ok', '补桥应把块标记为 ok');
-    assert.equal(ctx._wj._bridgeStatus.b2.status, 'ok', '第二块同样 ok');
+    // v0.10.2 复审 P3-1：plugin._bridgeStatus 死槽已删，改读真实状态源（会话记录的 bridgeStatus）
+    const bridgeNow = ctx._wj.getOrCreate('s1').bridgeStatus;
+    assert.equal(bridgeNow.b1.status, 'ok', '补桥应把块标记为 ok');
+    assert.equal(bridgeNow.b2.status, 'ok', '第二块同样 ok');
     // 限流：立刻再触发 turn/end（补一条消息让水位分支运行）不应再调宿主
     eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 100, time: 10000,
       data: { id: 'u100', role: 'user', content: 'x', tok: 10 } });
@@ -1046,7 +1048,6 @@ test('P0-2：pending 超 3 分钟即僵尸——reconcile 按 failed 重试而�
     wj.compressor.compress({ ids: ['u01', 'u02'], summary: '块摘要' });
     ctx._wj.getOrCreate('s1').bridgeStatus = { b1: { status: 'pending', at: Date.now() - 10 * 60 * 1000 } };
     ctx._wj._currentSessionId = 's1';
-    ctx._wj._bridgeStatus = ctx._wj.getOrCreate('s1').bridgeStatus;
     ctx._wj._lastHostSession = { id: 's1' };
     const reconcile = registered.find((d) => d.name === 'wj_reconcile');
     await reconcile.handler({});
@@ -1076,7 +1077,6 @@ test('P1-2：超 24h 的 ok 记录被清理（防 host-bridge.json 膨胀）', a
       bold: { status: 'ok', at: Date.now() - 25 * 60 * 60 * 1000 },
       bnew: { status: 'ok', at: Date.now() },
     };
-    ctx._wj._bridgeStatus = ctx._wj.getOrCreate('s1').bridgeStatus;
     ctx._wj._lastHostSession = { id: 's1' };
     const reconcile = registered.find((d) => d.name === 'wj_reconcile');
     await reconcile.handler({});
@@ -3086,5 +3086,97 @@ test('v0.8.1：不平衡类 skip 块重新可补桥（其余 skip 维持终态�
     assert.ok(out.includes(`${bB.id}: 已终态`), '其他 skip 维持终态');
     assert.equal(srec.bridgeStatus[bA.id].status, 'ok', 'bA 桥接应落 ok');
     assert.equal(srec.bridgeStatus[bB.id].status, 'skip', 'bB 保持 skip');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ===== v0.10.2 复审回归钉（宿主边界序列化防御族） =====
+
+test('v0.10.2 P2-2：BigInt content 消息消毒入账（session/event 端到端，不再永久丢消息）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    // 旧实现：store.append 的 JSON.stringify 抛 BigInt 错 → 事件链 catch → 消息永久不入账
+    assert.doesNotThrow(() => eventHandlers['session/event']({
+      type: 'user/message', sessionId: 's1', seq: 1, time: 1000,
+      data: { id: 'u1', role: 'user', content: [{ type: 'tool-call', name: 'f', arguments: { n: 1n } }], tok: 10 },
+    }));
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    assert.equal(wj.ledger.messages.size, 1, '消息应入账（消毒降级而非丢失）');
+    assert.equal(wj.ledger.messages.get('u1').ev.content[0].arguments.n, '1n', 'BigInt 消毒为字符串');
+    // 重放一致：盘上可解析、重放后消息保持
+    const { createWanjuan } = await import('../src/index.mjs');
+    const wj2 = createWanjuan({ dir });
+    assert.equal(wj2.ledger.messages.get('u1').ev.content[0].arguments.n, '1n', '重放后消毒内容保持');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.10.2 修复#4：mut 吸收失败 loud（store 只读时 warn，不再静默丢突变）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: false });
+    eventHandlers['session/event']({
+      type: 'user/message', sessionId: 's1', seq: 1, time: 1000,
+      data: { id: 'u1', role: 'user', content: 'v1', tok: 10 },
+    });
+    // 置只读：突变写入必失败（真机常态：根锁被其他实例持有时 store 降级只读）
+    ctx._wj.getOrCreate('s1').wj.store.readOnly = true;
+    eventHandlers['session/event']({
+      type: 'user/message', sessionId: 's1', seq: 1, time: 1001,
+      data: { id: 'u1', role: 'user', content: 'v2（宿主改写）', tok: 10 },
+    });
+    const warn = ctx._wj.logs.find((l) => l.msg.includes('宿主突变吸收失败'));
+    assert.ok(warn, `突变吸收失败应 loud warn：${JSON.stringify(ctx._wj.logs.map((l) => l.msg))}`);
+    assert.ok(warn.msg.includes('u1'), 'warn 应带消息 id');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.10.2 P2-1：桥接成功回调返回循环引用——状态 ok 不翻转 failed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    // 宿主契约外形态：compactRegion 成功但返回不可序列化对象（旧实现成功回调
+    // JSON.stringify(res) 抛错 → 落入 .catch → b1/b2 翻转 failed + 30min 冷却）
+    const circular = { ok: true };
+    circular.self = circular;
+    ctx.compaction = { compactRegion: async () => circular };
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: 1000 + i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 5 ? 30000 : 10 } });
+    }
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1, reason: { kind: 'completed' } } });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const { readFileSync, existsSync } = await import('node:fs');
+    const bp = join(ctx._wj.getOrCreate('s1').sid, 'host-bridge.json');
+    assert.ok(existsSync(bp), 'host-bridge.json 应存在');
+    const st = JSON.parse(readFileSync(bp, 'utf8'));
+    const statuses = Object.values(st).map((r) => r.status);
+    assert.ok(statuses.length >= 2, `两个分批块都应有状态：${JSON.stringify(st)}`);
+    assert.ok(statuses.every((s) => s === 'ok'), `成功不得被日志异常翻转：${JSON.stringify(st)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.10.2 P3-4：compaction 服务缺失时 emergency 折叠块收敛为 failed（不永恒 pending）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir); // 无 compaction（freshCtx 缺省）
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 25; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: 1000 + i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 5 ? 30000 : 10 } });
+    }
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1, reason: { kind: 'completed' } } });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const { readFileSync, existsSync } = await import('node:fs');
+    const bp = join(ctx._wj.getOrCreate('s1').sid, 'host-bridge.json');
+    const st = existsSync(bp) ? JSON.parse(readFileSync(bp, 'utf8')) : {};
+    const statuses = Object.values(st).map((r) => r.status);
+    assert.ok(statuses.length >= 2, `折叠块应有桥接状态：${JSON.stringify(st)}`);
+    assert.ok(statuses.every((s) => s === 'failed'), `服务缺失应标 failed（30min 冷却后可重试）：${JSON.stringify(st)}`);
+    assert.ok(statuses.every((s) => s !== 'pending'), '不得残留永恒 pending');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
