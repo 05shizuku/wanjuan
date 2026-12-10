@@ -96,6 +96,9 @@ for (const s of sessions) {
 // ---- 5. 水位精度（最新观测） ----
 console.log('\n== 水位精度（各会话最新观测：estBy+baseline vs input） ==');
 const reqFiles = [];
+// 复审 R10（片D2 ③）：收编（root）形态补扫——L81 账本审计已扫根目录，水位段漏
+// 根 requests.jsonl 与 daily-snapshot L79 口径不一
+if (existsSync(join(dir, 'requests.jsonl'))) reqFiles.push({ label: 'root(收编)', f: join(dir, 'requests.jsonl') });
 if (existsSync(join(dir, 'sessions'))) { // v0.9.0-m5.6（复审 C-P1-2）：缺失守卫
   for (const d of readdirSync(join(dir, 'sessions'))) {
     const f = join(dir, 'sessions', d, 'requests.jsonl');
@@ -113,13 +116,15 @@ for (const { label, f } of reqFiles) {
     }
     if (rs.length === 0) continue;
     const last = rs[rs.length - 1];
-    // 复审 R10（片D ③）：isFinite 硬化——字符串字段拼接致 err=NaN 仍落 ✓ 分支、
-    // khat 缺失打 NaN（daily-snapshot.mjs:151 同款已修，此处对齐）
-    const book = (Number.isFinite(last.estBy) ? last.estBy : 0) + (Number.isFinite(last.baseline) ? last.baseline : 0);
-    const err = last.input > 0 && Number.isFinite(book) ? (((book - last.input) / last.input) * 100).toFixed(1) : '?';
+    // 复审 R10（片D ③）+ R10（片D2 ②）：isFinite 硬化——坏字段（字符串/null）记录不再
+    // 静默按 0 计账面给假告警，判 '?'（daily-snapshot.mjs:151 同款对齐）
+    const okEst = Number.isFinite(last.estBy);
+    const okBase = Number.isFinite(last.baseline);
+    const book = (okEst ? last.estBy : 0) + (okBase ? last.baseline : 0);
+    const err = last.input > 0 && okEst && okBase ? (((book - last.input) / last.input) * 100).toFixed(1) : '?';
     const flag = err === '?' ? ' ?' : Math.abs(Number(err)) > 10 ? ' ⚠️' : ' ✓'; // v0.9.0-m5.6（复审 C-P3-16）：无样本不再标 ✓
-    const khatStr = Number.isFinite(Number(last.khat)) ? Number(last.khat).toFixed(2) : '?';
-    console.log(`[${label}] input=${Number.isFinite(last.input) ? last.input : '?'} 账面=${Number.isFinite(book) ? book : '?'} 误差 ${err}%${flag} (k̂=${khatStr})`);
+    const khatStr = (last.khat == null || last.khat === '' || !Number.isFinite(Number(last.khat))) ? '?' : Number(last.khat).toFixed(2);
+    console.log(`[${label}] input=${Number.isFinite(last.input) ? last.input : '?'} 账面=${(okEst && okBase) ? book : '?'} 误差 ${err}%${flag} (k̂=${khatStr})`);
   } catch (e) {
     console.log(`[${label}] 读取失败: ${e.message}`);
   }

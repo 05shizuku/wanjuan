@@ -30,7 +30,8 @@ export class BlocksManager {
     // 的写透窗口闭合（raw 落盘后 recordFold 因 append 抛错再删的半途态不再发生）
     if (this.store.readOnly) throw new BlockError('READ_ONLY', '只读实例拒绝写入块原文（根目录锁被其他进程持有）');
     const path = this._rawPath(blockId);
-    const tmp = path + '.tmp';
+    // 复审 R10（片A P3-3）：tmp 唯一化对齐 store.writeBlock/estimate 范式
+    const tmp = `${path}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
     const lines = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
     const bytes = Buffer.byteLength(lines);
     if (bytes > this.rawMaxBytes) {

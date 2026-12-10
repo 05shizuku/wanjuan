@@ -90,7 +90,12 @@ export function reportFromDisk({ dir }) {
   // 不再一条坏行炸整份报告（轮转边界行最易坏）
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    try { out.push(JSON.parse(line)); } catch { bad++; }
+    // 复审 R10（片D1 P3）：对象类型守卫对齐 readAll R10 硬化——标量/数组行不再计入总数
+    try {
+      const o = JSON.parse(line);
+      if (o && typeof o === 'object' && !Array.isArray(o)) out.push(o);
+      else bad++;
+    } catch { bad++; }
   }
   const badNote = bad > 0 ? `\n（跳过坏行 ${bad} 条）` : '';
   return '== 万卷月报（仅请求侧）==\n请求总数：' + out.length + badNote;

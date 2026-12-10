@@ -132,7 +132,9 @@ export class Diagnoser {
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
           const o = JSON.parse(lines[i]);
-          if (o && typeof o === 'object') return o;
+          // 复审 R10（片D1 P3）：与 readAll:116 守卫对称补 !Array.isArray——尾部数组行
+          // 会被当 prevRec 返回（叠加 legacy 记录 bootChanged 恒真 → 首请求误归因 restart）
+          if (o && typeof o === 'object' && !Array.isArray(o)) return o;
         } catch { continue; }
       }
       return null;

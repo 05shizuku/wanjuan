@@ -51,7 +51,11 @@ function analyzeSession(sdir) {
   const reqPath = join(sdir, 'requests.jsonl');
   const bigRequests = [];
   if (existsSync(reqPath)) {
-    for (const line of readFileSync(reqPath, 'utf8').split('\n')) {
+    // 复审 R10（片D2 ④）：readFileSync 包 try——读失败（权限/占用）不再崩全脚本，
+    // 与同文件 analyzeSession 及家族逐文件容错口径对齐
+    let text = '';
+    try { text = readFileSync(reqPath, 'utf8'); } catch (err) { return { sdir, error: `requests.jsonl 读取失败: ${err?.message ?? '未知'}`, unfolds: [], bigRequests: [] }; }
+    for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       try {
         const r = JSON.parse(line);

@@ -102,7 +102,9 @@ export class NudgeManager {
   // 复用时旧状态会误伤新候选的降频生命周期
   pruneFolded(foldedIdSet) {
     for (const k of [...this.rangeStates.keys()]) {
-      if (foldedIdSet.has(k)) this.rangeStates.delete(k);
+      // 复审 R10（片C P3-3）：key 为 String(range[0])，id 非字符串形态（防御性）时
+      // Number 化补比对，避免 Set.has 形态错配清理失效
+      if (foldedIdSet.has(k) || foldedIdSet.has(Number(k))) this.rangeStates.delete(k);
     }
   }
 

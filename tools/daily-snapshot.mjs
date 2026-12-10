@@ -105,7 +105,11 @@ if (rNow === null || rPrev === null) {
 } else {
   const drift = rPrev > 0 ? (rNow - rPrev) / rPrev : (rNow > 0 ? 1 : 0);
   const pct = (x) => (x * 100).toFixed(1) + '%';
-  const alarm = rPrev > 0 && drift > 0.2 ? ' ⚠️ 周环比漂移 >20%——按 DESIGN 验收 16 应告警排查' : '';
+  // 复审 R10（片D2 ①）：rPrev=0 时告警被 rPrev>0 短路——0→正（前7天零样本、本窗出现
+  // 降级）是验收 16 的真实告警情形，不再盲区
+  const alarm = rPrev > 0
+    ? (drift > 0.2 ? ' ⚠️ 周环比漂移 >20%——按 DESIGN 验收 16 应告警排查' : '')
+    : (rNow > 0 ? ' ⚠️ 前7天零样本→本窗出现降级（0→正）——按 DESIGN 验收 16 应告警排查' : '');
   console.log(`[验收16·降级率漂移] 近7天 ${pct(rNow)}（${recentDeg}/${recentRec}） vs 前7天 ${pct(rPrev)}（${prevDeg}/${prevRec}）｜漂移 ${(drift * 100).toFixed(1)}%${alarm}`);
 }
 // 验收15 代理计数：failed 终态桥接 + 工具报错（用户可感知故障的保守代理）
@@ -148,7 +152,8 @@ for (const s of top3) {
   const l = s.last;
   // v0.9.0-m5.6（复审 C-P3-15）：t 缺失不再 RangeError 崩哨兵；khat 缺失显示 ? 而非 NaN
   const tStr = Number.isFinite(l.t) ? new Date(l.t).toISOString().slice(5, 16) : '时间未知';
-  const kStr = Number.isFinite(Number(l.khat)) ? Number(l.khat).toFixed(3) : '?';
+  // 复审 R10（片D2 ⑤）：Number(null)/Number('') 折算为 0——khat 缺失显 '?'（C-P3-15 口径）
+  const kStr = (l.khat == null || l.khat === '' || !Number.isFinite(Number(l.khat))) ? '?' : Number(l.khat).toFixed(3);
   console.log(`  ${s.f.replace(dir + '/', '').replace(dir, '.')} 共${s.n}条 | 最新: ${tStr} input=${Number.isFinite(l.input) ? l.input : '?'} khat=${kStr}`);
 }
 

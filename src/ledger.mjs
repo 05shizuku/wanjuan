@@ -372,8 +372,14 @@ export class Ledger {
       // （replay 旧语义解构 null 崩溃 → 0000 卷砖化 → 重启全会话离线）。层级由 promote 事件重建。
       if (b.range == null && !b.ids) continue;
       const span = spanByBlock.get(b.id) ?? (b.seqSpan ?? null); // v0.6.12 审计增强
-      // R7：新格式用事件携带的 ids（权威）；旧 range fold 回退内存重建的折叠消息集合
-      const ids = b.ids ?? (idsByBlock.get(b.id) ?? undefined);
+      // R7：新格式用事件携带的 ids（权威）；旧 range fold 回退内存重建的折叠消息集合。
+      // R10（片A P2-1）：同块多 fold 崩溃混合态（_apply latest-wins 合并）下 b.ids 可能
+      // 缺首折独有消息——与内存 folded 重建集取并集，极简流等价性恢复（ids 是精确
+      // 集合，重放逐 id 物化，顺序无关）
+      const rebuilt = idsByBlock.get(b.id);
+      const ids = b.ids
+        ? (rebuilt && rebuilt.length > 0 ? [...new Set([...b.ids, ...rebuilt])] : b.ids)
+        : (rebuilt && rebuilt.length > 0 ? rebuilt : undefined);
       out.push({ k: 'fold', block: b.id, tier: b.tier, range: b.range, srcTok: b.srcTok, sumTok: b.sumTok, rawRef: b.rawRef,
         ...(ids && ids.length > 0 ? { ids } : {}), ...(b.stubs ? { stubs: b.stubs } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
     }

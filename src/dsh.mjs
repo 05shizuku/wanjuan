@@ -851,7 +851,6 @@ export function apply(ctx, config = {}) {
     try {
       const nowTs = Date.now();
       if (sessionId && !plugin.readOnly && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
-        plugin._calibSavedAt.set(sessionId, nowTs); // R15-P2-1：写真实实例状态（原 ?? new Map() 写入即弃）
         const sdir = plugin.getOrCreate(sessionId)?.sid;
         if (sdir) {
           const ct = join(sdir, 'calib.json.tmp');
@@ -860,6 +859,9 @@ export function apply(ctx, config = {}) {
             lastRealInput: plugin._lastRealInput?.get(sessionId) ?? null,
           }), 'utf8');
           renameSync(ct, join(sdir, 'calib.json'));
+          // 复审 R10（片B P3）：节流戳移到写盘成功后——renameSync 失败被吞时 60s 内
+          // 即可重试（R15-P2-1：仍写真实实例状态，不再先于写盘）
+          plugin._calibSavedAt.set(sessionId, nowTs);
         }
       }
     } catch {}
@@ -1086,7 +1088,10 @@ export function apply(ctx, config = {}) {
   // 主 catch 与解锁重试 catch 共用，重试撞终态不再被无条件 pending 绕过 30min 冷却
   const classifyBridgeError = (sid, blockId, msg) => {
     if (msg.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
-    if (msg.includes('context length') || msg.includes('maximum context') || msg.includes('too long')) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
+    // 复审 R10（片B P3）：'too long' 子串过宽（"took too long" 类非超窗口错误会被误判
+    // skip 终态致块永久失桥）——要求同时含 token/context 字样才按超窗口分类
+    if (msg.includes('context length') || msg.includes('maximum context')
+      || (msg.includes('too long') && (msg.includes('token') || msg.includes('context')))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
     if (msg.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
     if (msg.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
     if (msg.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }
@@ -1318,6 +1323,11 @@ export function apply(ctx, config = {}) {
                     plugin.pushLog('log', `M3.5：解锁重试再撞锁（${msg.slice(0, 80)}），挂起重试`);
                     return;
                   }
+                  // 复审 R10（片B P3）：重试超时与主路径同设宽限窗——abort 不保证宿主中止，
+                  // 孤儿摘要可能仍在跑，busyLockRepair 补 end 前需宽限窗防双 end
+                  if (msg.includes('桥接超时') || msg.includes('重试超时')) {
+                    (plugin._bridgeLimbo ??= new Map()).set(sid, Date.now() + timeoutMs + 60000);
+                  }
                   classifyBridgeError(sid, blockId, msg);
                   plugin.pushLog('warn', `M3.5：解锁重试失败：${msg.slice(0, 120)}`);
                   return;
@@ -1515,7 +1525,13 @@ export function apply(ctx, config = {}) {
         // 且宿主消息 id 是 UUID，字典序≠时间序（2026-11-14 实测），必须按 at 排出真实时间序。
         const activeMsgs = wj.ledger.getActiveMessages();
         // 已知盲区（复审 R8-P3-2）：≤20 条的会话不建切窗基线、不预警——小会话跨量级切窗损失小，设计可接受
-        if (activeMsgs.length <= TAIL_RETENTION) return;
+        let foldBridge = null; // 本轮折叠的宿主桥接 promise（供自动补桥排队；上移使小会话早退也能排队）
+        if (activeMsgs.length <= TAIL_RETENTION) {
+          // 复审 R10（片B P3）：小会话早退不再连带跳过自动补桥——历史折叠块的补桥
+          // 不因当前活跃消息少而停摆（此前仅冷启动/手动路径可补）
+          Promise.resolve(foldBridge).then(() => plugin._autoReconcile?.(sessionId)).catch(() => {});
+          return;
+        }
         const byTime = [...activeMsgs].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 
         let provider = '', model = '';
@@ -1593,7 +1609,7 @@ export function apply(ctx, config = {}) {
             usageRatio = realRatio;
           }
         } catch {}
-        let foldBridge = null; // 本轮折叠的宿主桥接 promise（供自动补桥排队）
+        // foldBridge 声明已上移至小会话早退判定之前（复审 R10）
 
         const wmAction = classifyWaterMark(usageRatio); // v0.9.0-m5.7（复审 A-P3）：单次计算，消除同 turn 双调用
         if (wmAction === 'emergency') { // v0.9.0-m5.3：≥95%（阈值单点化于 gate.mjs）
@@ -1656,6 +1672,9 @@ export function apply(ctx, config = {}) {
                   sumTok: wj.estimator.estimate({ messages: [{ tok: estimateTok(summary), cls: 'text' }] }, { provider, model }).estRaw, // P0-8：estimate 只读 tok，bytes 恒 0
                 });
                 plugin.pushLog('log', `✅ 自动折叠完成：块 ${blockId}，账本释放 ${batch.length} 条消息${batches.length > 1 ? `（批 ${bi + 1}/${batches.length}）` : ''}。`);
+                // 复审 R10（片B P3）：emergency 强折同样清理降频旧键（手动路径已接，
+                // 强折路径漏接——nudge 候选被强折后 reject 状态泄漏）
+                try { wj.nudge.pruneFolded(new Set(batch.map((m) => m.id))); } catch {}
                 plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
                 if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
                 // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 // src/estimate.mjs
 const BIAS = 1.05;
 const PRIOR_WEIGHT_M = 5;
@@ -43,7 +43,14 @@ export class Estimator {
     const okOut = Number.isFinite(info.output) && info.output > 0;
     const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior > 0);
     if (!okWin || !okOut || !okPrior) {
-      this._warn(`模型条目非法（${provider}/${model}）: window=${info.window} output=${info.output} khatPrior=${info.khatPrior}——非法字段按兜底值降级`);
+      // 复审 R10（片A P3-4）：warn 按 key 节流——estimate 双查 + fits 复调每轮最多
+      // 4 次同 warn 刷屏；degrade 本身有去重，warn 只首次发声
+      this._badModelWarned = this._badModelWarned ?? new Set();
+      const wkey = `${provider}/${model}`;
+      if (!this._badModelWarned.has(wkey)) {
+        this._badModelWarned.add(wkey);
+        this._warn(`模型条目非法（${provider}/${model}）: window=${info.window} output=${info.output} khatPrior=${info.khatPrior}——非法字段按兜底值降级`);
+      }
       this._degrade('bad-model-entry');
       return {
         window: okWin ? info.window : UNKNOWN_WINDOW,
@@ -156,8 +163,14 @@ export class Estimator {
         //（Date.now-pid-rand）。固定名在多写者（防御纵深：根锁理论上挡住跨进程，
         // 同进程同步串行无竞态）下互相截断同一名，撕裂落盘整表回先验
         const tpath = `${this.calibFile}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-        writeFileSync(tpath, JSON.stringify(obj), 'utf8');
-        renameSync(tpath, this.calibFile);
+        try {
+          writeFileSync(tpath, JSON.stringify(obj), 'utf8');
+          renameSync(tpath, this.calibFile);
+        } catch (e) {
+          // 复审 R10（片C P3-2）：唯一名 tmp 写失败即时清理（防磁盘垃圾累积；
+          // Store 构造期 >1h 清扫兜底，此处不留到下次）
+          try { unlinkSync(tpath); } catch {}
+        }
       } catch {}
     }
     return true;

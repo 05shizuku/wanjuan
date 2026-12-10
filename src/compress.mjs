@@ -62,6 +62,12 @@ export class Compressor {
     }                                  // ledger 按字典序解析，折叠集合与 raw 归档不一致（外部用户报告）
 
     const blockId = this._nextBlockId();
+    // 复审 R10（片A P2-2）：块号复用预检——崩溃/外部删 raw+meta 后 getMaxBlockId 回落，
+    // 新折叠复用旧块号会覆写其 raw（recordFold 因「消息已属块」抛错后 compress-fold-kept
+    // 残留指向新内容，原 RAW_MISSING loud 变静默错内容）。账本仍有该块时 loud 拒绝。
+    if (this.ledger.blocks.has(blockId)) {
+      throw new InvariantError('归属唯一', `块号 ${blockId} 已被既有块占用（疑似外部删除 raw/meta 后块号回落）——请先处理旧块（wj_unfold 或手工归档）再折叠`);
+    }
     const srcTok = toFold.reduce((s, m) => s + (m.tok || 0), 0);
     const rawRef = `block.${blockId}.raw.jsonl`;
 

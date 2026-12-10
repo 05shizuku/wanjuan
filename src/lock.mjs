@@ -136,18 +136,39 @@ export class LockManager {
     }
     // 复审 R9（片C P2）：竞争预算耗尽后终审一次 wx——missing/staleZero 自愈路径落在
     // 末轮 attempt 时锁已确认不存在（或障碍已自清），此刻独占创建必能成功；
-    // 对端快速启停的 EEXIST→missing 连击不再造成无谓永久只读（reason 也不再失真）
+    // 对端快速启停的 EEXIST→missing 连击不再造成无谓永久只读（reason 也不再失真）。
+    // R10（片C P2-1/P3-1）：终审路径与主路径同语义——写失败自清理（R15-P2-7 范式）
+    // + 回读 token 复核（双写者窗口闭合一侧）
+    let finalCreated = false;
     try {
       const fd = openSync(this.path, 'wx');
+      finalCreated = true;
       try {
         writeSync(fd, JSON.stringify({ pid: process.pid, boot: this.bootId, at: Date.now(), token: this.ownerToken }));
       } finally { closeSync(fd); }
+      try {
+        const cur = JSON.parse(readFileSync(this.path, 'utf8'));
+        if (cur?.token !== this.ownerToken) {
+          // 他人已接管：不删他人锁（R15 范式），本实例降级只读
+          this.acquired = false;
+          this.readOnly = true;
+          this.holder = (cur && typeof cur.pid === 'number') ? cur : null;
+          this.reason = 'held-by-live-process';
+          this.onWarn('[wanjuan] 根锁在终审创建窗口被其他实例接管——本实例降级只读');
+          return this;
+        }
+      } catch { /* 回读失败不猜测：以本实例写入为准 */ }
       this.acquired = true;
       this.readOnly = false;
       this.reason = '';
       this._hookExit();
       return this;
-    } catch { /* 终审仍失败（真竞争）：维持 contention 只读 */ }
+    } catch {
+      // R10（片C P2-1）：终审写失败（磁盘满/IO 错）自清理 0 字节空锁——不留地雷
+      //（他实例 10s 内启动会误判 unreadable 只读）
+      try { if (finalCreated) unlinkSync(this.path); } catch {}
+      /* 终审仍失败（真竞争/IO）：维持 contention 只读 */
+    }
     this.readOnly = true;
     this.reason = 'lock-contention-unresolved';
     this.onWarn('[wanjuan] 根锁竞争未解决——本实例降级只读');

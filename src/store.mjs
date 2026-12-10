@@ -140,7 +140,6 @@ export class Store {
     // 新事件会与半行拼成一行，一坏坏俩。首次追加时检查文件尾字节，非 \n 先补一个，
     // 把半行隔离成独立坏行（replay 的 try/catch 只丢它一条）。每实例仅查一次。
     if (this._tailChecked === undefined) {
-      this._tailChecked = true;
       try {
         const cur = this._currentSegPath();
         if (existsSync(cur)) {
@@ -154,7 +153,9 @@ export class Store {
             } finally { closeSync(fd); }
           }
         }
-      } catch {}
+        this._tailChecked = true; // 复审 R10（片A P3-5）：检查成功才置位——首次抛错
+        //（权限/IO，catch 吞）后下次 append 重试，半行隔离不再永久跳过
+      } catch { this._tailChecked = undefined; }
     }
     appendFileSync(this._currentSegPath(), line, 'utf8');
     if (this._segSize === undefined) this._segSize = 0;
