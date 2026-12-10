@@ -65,7 +65,7 @@ export function createWanjuan({
   // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
   // 调用方补设，绕过 dsh 直接装配时只读落盘契约会被破坏
   if (readOnly) estimator.readOnly = true;
-  const diagnoser = new Diagnoser({ dir, readOnly });
+  const diagnoser = new Diagnoser({ dir, readOnly, onWarn }); // 复审 R22（M1 P3）：readAll 坏行信号接入透传族
   const blocks = new BlocksManager({ store, onWarn }); // 复审 R12（片C P3）：坏行 warn 接入透传族
   const compressor = new Compressor({ ledger, blocks });
   const restorer = new Restorer({ ledger, blocks });

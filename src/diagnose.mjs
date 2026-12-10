@@ -62,9 +62,12 @@ export function classifyMiss({ usage, est, divergeAt = null, baseline = 0, conte
 }
 
 export class Diagnoser {
-  constructor({ dir, readOnly = false }) {
+  constructor({ dir, readOnly = false, onWarn } = {}) {
     this.dir = dir;
     this.readOnly = readOnly; // v0.8.0 根锁
+    // 复审 R22（M1 P3）：onWarn 透传族接入（与 store/blocks 同族）——readAll 坏行信号
+    // 不再走 console 死信道（「报告基于残缺数据」的唯一披露点必须生产可见）
+    this.onWarn = onWarn ?? ((msg) => console.warn(`[wanjuan/diagnose] ${msg}`));
     if (!this.readOnly && !existsSync(dir)) mkdirSync(dir, { recursive: true }); // R13-P3-2：只读实例不建目录（C-P0-1 构造期副作用契约补全）
     this.path = join(dir, 'requests.jsonl');
   }
@@ -125,7 +128,8 @@ export class Diagnoser {
         else bad++;
       } catch { bad++; }
     }
-    if (bad > 0) console.warn(`[wanjuan/diagnose] requests.jsonl 有 ${bad} 行损坏，已跳过`);
+    // 复审 R22（M1 P3）：坏行信号走 onWarn 透传族（包 try——自定义 onWarn 抛错不中断 readAll）
+    if (bad > 0) { try { this.onWarn(`requests.jsonl 有 ${bad} 行损坏，已跳过`); } catch {} }
     return out;
   }
 
