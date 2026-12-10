@@ -107,7 +107,11 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null, tokenizerCtx
   const existing = wj.ledger.messages.get(id);
   if (existing && existing.status === 'active' && message.content !== undefined) {
     let oldC = null, newC = null;
-    try { oldC = JSON.stringify(existing.ev.content ?? null); newC = JSON.stringify(message.content ?? null); } catch {}
+    try { oldC = JSON.stringify(existing.ev.content ?? null); newC = JSON.stringify(message.content ?? null); } catch (e) {
+      // 复审 R16（H2 P3）：比对序列化失败不再静默绕过 loud 通道（BigInt/循环引用是
+      // 本项目认定的真实威胁形态——突变吸收失败应与 recordMut 失败同获 warn）
+      try { plugin?.pushLog?.('warn', `宿主突变比对序列化失败（消息 ${id}）：${e?.message ?? e}——按新消息处理`); } catch {}
+    }
     if (oldC !== null && newC !== null && oldC !== newC) {
       try {
         wj.ledger.recordMut({ id, at: at ?? Date.now(), bytes: Buffer.byteLength(newC), content: message.content, tok: estimateTok(message.content, tokenizerCtx ?? {}) });

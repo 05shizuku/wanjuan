@@ -215,8 +215,11 @@ export class Estimator {
           renameSync(tpath, this.calibFile);
         } catch (e) {
           // 复审 R10（片C P3-2）：唯一名 tmp 写失败即时清理（防磁盘垃圾累积；
-          // Store 构造期 >1h 清扫兜底，此处不留到下次）
+          // Store 构造期 >1h 清扫兜底，此处不留到下次）。
+          // 复审 R16（H2 P3）：写失败 loud——磁盘满/EPERM（Windows 占用）静默中断会让
+          // 重启回先验且零信号（_calibLastSave 已提前更新，节流放大静默）
           try { unlinkSync(tpath); } catch {}
+          try { this._warn(`k̂ 校准落盘失败：${e?.message ?? e}`); } catch {}
         }
       } catch {}
     }

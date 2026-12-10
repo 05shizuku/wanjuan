@@ -167,9 +167,14 @@ export class LockManager {
       // R10（片C P2-1）：终审写失败（磁盘满/IO 错）自清理 0 字节空锁——不留地雷
       //（他实例 10s 内启动会误判 unreadable 只读）
       try { if (finalCreated) unlinkSync(this.path); } catch {}
-      // 复审 R15（G1 P3）：捕获错误对象——reason/warn 携带真实原因（与主路径
-      // 'lock-create-failed: <msg>' 同族口径），磁盘满类故障不再被误导为双实例竞争
-      this.reason = `lock-create-failed: ${finalErr?.message ?? finalErr}`;
+      // 复审 R15（G1 P3）+ R16（H1 P3）修正：捕获错误对象并分流——EEXIST 是竞争
+      //（他实例在 unlink 后 wx 重建，与主路径口径一致归 contention）；其他错误
+      //（磁盘满/IO）才是 lock-create-failed（R15 版把 EEXIST 也误标为创建失败，反向失真）
+      if (finalErr?.code === 'EEXIST') {
+        this.reason = 'lock-contention-unresolved';
+      } else {
+        this.reason = `lock-create-failed: ${finalErr?.message ?? finalErr}`;
+      }
     }
     this.readOnly = true;
     if (!this.reason) this.reason = 'lock-contention-unresolved';
