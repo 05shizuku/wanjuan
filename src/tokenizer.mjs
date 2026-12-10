@@ -142,9 +142,11 @@ export function estimateTok(content, opts) {
     return Math.max(1, _estimateString(text) + images * 1100);
   };
   if (text.length > 0 && provider && model) {
-    const tokenizer = _modelTokenizers.get(_tokenizerKey(provider, model));
-    if (tokenizer) {
-      try {
+    // 复审 R12（收敛轮 V1 P3）：_tokenizerKey（内部 String(provider)）同样纳入 try——
+    // provider 为带抛错 toString 的异常对象时不再穿透事件链（同防御族收口）
+    try {
+      const tokenizer = _modelTokenizers.get(_tokenizerKey(provider, model));
+      if (tokenizer) {
         const n = tokenizer(text);
         // 复审 R11（片M6-T P2）：异步返回（async 函数通过 typeof function 校验）被丢弃
         // 的 Promise 无 catch 兜底——reject 时 unhandledRejection 带崩宿主（Node ≥15
@@ -160,9 +162,9 @@ export function estimateTok(content, opts) {
         } else {
           _tokenizerStats.errors++;
         }
-      } catch {
-        _tokenizerStats.errors++;
       }
+    } catch {
+      _tokenizerStats.errors++;
     }
   }
   return fallback();

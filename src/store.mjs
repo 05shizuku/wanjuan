@@ -205,7 +205,10 @@ export class Store {
     }
     if (this.degraded.length > 0 && !this._degradedWarned) {
       this._degradedWarned = true;
-      this.onWarn(`账本有 ${this.degraded.length} 行损坏，已跳过。详情: ${JSON.stringify(this.degraded)}`);
+      // 复审 R12（收敛轮 V1 P3）：与 append 同族——自定义 onWarn 抛错不再中断 replay
+      try {
+        this.onWarn(`账本有 ${this.degraded.length} 行损坏，已跳过。详情: ${JSON.stringify(this.degraded)}`);
+      } catch {}
     }
     return this._reduce(events);
   }

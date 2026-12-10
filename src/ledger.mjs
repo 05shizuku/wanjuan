@@ -190,6 +190,10 @@ export class Ledger {
         }
       }
     } else if (ev.k === 'promote') {
+      // 复审 R12（收敛轮 V2 P3）：与 fold 同款「先校验后注册」——children 不可迭代
+      //（手写/损坏账本的合法 JSON 脏值）时不再先 set 幽灵父块再在迭代处抛错
+      //（full-audit 的 assertInvariants 曾永久抛错直到 compact 自愈）
+      if (!Array.isArray(ev.children)) { this._degrade('promote-children-not-array'); return; }
       let parent = this.blocks.get(ev.parent);
       if (!parent) {
         parent = {

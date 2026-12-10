@@ -124,7 +124,9 @@ export class BlocksManager {
       }
     }
     this.lastReadBadLines = bad;
-    if (bad > 0) this.onWarn(`块 ${blockId} 的原文有 ${bad} 行损坏（tolerant 读取，已跳过）`);
+    // 复审 R12（收敛轮 V1 P3）：与 store/estimate 同族——自定义 onWarn 抛错不再让
+    // tolerant 读取的 best-effort 语义被破坏
+    if (bad > 0) { try { this.onWarn(`块 ${blockId} 的原文有 ${bad} 行损坏（tolerant 读取，已跳过）`); } catch {} }
     return out;
   }
 
