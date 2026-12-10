@@ -76,11 +76,12 @@ export class Ledger {
         rawRef: ev.rawRef, note: ev.note,
         seqSpan: ev.seqSpan || prev?.seqSpan || null,   // v0.6.12：宿主侧 seq 跨度（审计可追溯）
         atRange: ev.atRange || prev?.atRange || null,   // 时间锚
-        ids: ev.ids || prev?.ids || null,               // M3：显式 id 集合（UUID 主机的 id 字典序≠时间序）
+        ids: Array.isArray(prev?.ids) ? [...prev.ids] : null, // M3：初值=prev 基线；本 fold 成员在下方分支后并入（复审 R11）
         stubs: Array.isArray(ev.stubs) ? ev.stubs : (prev?.stubs ?? null), // v0.9.0-m5.8（根修⑥）：消息快照随块透传（引用复用事件数组——只读约定勿原地变异，防写穿 _compactionEvents 序列化副本，复审 F7）
         children: prev?.children, promotedInto: prev?.promotedInto, // R13-P3-3：混合态旧卷 fold 重放不抹 promote 层级（字段级合并补全两轴）
       };
       this.blocks.set(ev.block, block);
+      const foldedNow = []; // 复审 R11（片A P2）：本 fold 实际折叠的成员（ids 物化或区间扫描标记）
       if (Array.isArray(ev.ids)) {
         // 精确集合折叠：不依赖 id 排序
         // v0.9.0-m5.2（复审①）：ids 物化消息 stub——直接 id 查找（整表扫描 270ms 违
@@ -103,6 +104,7 @@ export class Ledger {
             }
             this.messages.set(id, { ev: stub, status: 'folded', blockId: ev.block });
           } else if (m.status === 'active') { m.status = 'folded'; m.blockId = ev.block; }
+          foldedNow.push(id);
         }
       } else {
         // 旧语义：id 字典序区间（仅当 id 排序与时间序一致时才安全）
@@ -111,8 +113,17 @@ export class Ledger {
           if (id >= start && id <= end && m.status === 'active') {
             m.status = 'folded';
             m.blockId = ev.block;
+            foldedNow.push(id);
           }
         }
+      }
+      // 复审 R11（片A P2）：ids = 本 fold 成员 ∪ prev.ids 并集——与 _compactionEvents 的
+      // idsByBlock 并集同语义（R7 只修了压缩输出、未修本视图）。混合态下事件覆盖丢首折
+      // 独有成员（旧格式 fold 的成员在 range 里），unfold 只复活子集、其余永久卡 folded。
+      // ids 是精确集合，并集顺序无关；单 fold 新格式为 no-op（prev 无 ids）。
+      if (foldedNow.length > 0 || Array.isArray(prev?.ids)) {
+        const merged = [...new Set([...(Array.isArray(prev?.ids) ? prev.ids : []), ...foldedNow])];
+        if (merged.length > 0) block.ids = merged;
       }
     } else if (ev.k === 'evict') {
       // v0.9.0-m5.2：同 fold——未知 id 物化 evicted stub（压缩流 evict 事件重放自足）

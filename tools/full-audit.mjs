@@ -70,13 +70,19 @@ function auditSession(sessDir, label) {
 
 // ---- 扫描全部会话 + root ----
 // v0.9.0-m5.6（复审 C-P1-2）：sessions/ 缺失 → 空扫描 + 提示，不再无头崩
+// 复审 R11（片D P3）：withFileTypes 过滤杂散文件条目 + try 包裹——sessions 为文件/
+// 含杂散文件时不再 ENOTDIR 中途崩
 const sessionsDirPath = join(dir, 'sessions');
-const sessions = existsSync(sessionsDirPath)
-  ? readdirSync(sessionsDirPath).map((d) => ({
-      label: d.replace('session-', '').slice(0, 8),
-      path: join(sessionsDirPath, d),
-    }))
-  : [];
+let sessionEntries = [];
+if (existsSync(sessionsDirPath)) {
+  try { sessionEntries = readdirSync(sessionsDirPath, { withFileTypes: true }); } catch { sessionEntries = []; }
+}
+const sessions = sessionEntries
+  .filter((e) => e.isDirectory())
+  .map((e) => ({
+    label: e.name.replace('session-', '').slice(0, 8),
+    path: join(sessionsDirPath, e.name),
+  }));
 if (!existsSync(sessionsDirPath)) console.log('（未找到 sessions/ 目录——只扫根目录收编形态）');
 if (existsSync(join(dir, 'ledger.0001.jsonl')) || existsSync(join(dir, 'ledger.0000.jsonl'))) {
   sessions.push({ label: 'root(收编)', path: dir });
@@ -99,10 +105,12 @@ const reqFiles = [];
 // 复审 R10（片D2 ③）：收编（root）形态补扫——L81 账本审计已扫根目录，水位段漏
 // 根 requests.jsonl 与 daily-snapshot L79 口径不一
 if (existsSync(join(dir, 'requests.jsonl'))) reqFiles.push({ label: 'root(收编)', f: join(dir, 'requests.jsonl') });
-if (existsSync(join(dir, 'sessions'))) { // v0.9.0-m5.6（复审 C-P1-2）：缺失守卫
-  for (const d of readdirSync(join(dir, 'sessions'))) {
-    const f = join(dir, 'sessions', d, 'requests.jsonl');
-    if (existsSync(f)) reqFiles.push({ label: d.replace('session-', '').slice(0, 8), f });
+// 复审 R11（片D P3）：withFileTypes + try 同款守卫
+if (existsSync(sessionsDirPath)) {
+  for (const e of sessionEntries) {
+    if (!e.isDirectory()) continue;
+    const f = join(sessionsDirPath, e.name, 'requests.jsonl');
+    if (existsSync(f)) reqFiles.push({ label: e.name.replace('session-', '').slice(0, 8), f });
   }
 }
 for (const { label, f } of reqFiles) {

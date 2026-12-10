@@ -67,8 +67,11 @@ export class Diagnoser {
 
   record({ n, t = Date.now(), provider, model, usage, est, khat, calibrating, degraded = [], divergeAt = null, overrideMissKind = null, baseline = 0, context = null, boot = null }) {
     if (this.readOnly) return null; // v0.8.0 根锁：只读实例不写共享遥测（requests.jsonl 为 append 型，双进程交错会撕裂半行）
-    const input = usage?.input_tokens ?? 0;
-    const cached = usage?.cached ?? 0;
+    // 复审 R11（片D P2）：落盘前数值校验——classifyMiss:22-23 的 typeof 守卫未贯彻到
+    // 落盘，宿主一次非数值 usage（字符串经 normalizeUsage 算术拼接）会让
+    // rec.input/missTok=NaN/字符串落盘，一条坏行污染整份月报（hitRate/byOwner 全 NaN）
+    const input = Number.isFinite(usage?.input_tokens) ? usage.input_tokens : 0;
+    const cached = Number.isFinite(usage?.cached) ? usage.cached : 0;
     const missTok = Math.max(0, input - cached);
     const missKind = overrideMissKind || classifyMiss({ usage, est, divergeAt, baseline, context: context ?? {} });
 
@@ -153,18 +156,22 @@ export class Diagnoser {
     const byOwner = { host: 0, upstream: 0, wanjuan: 0, environment: 0, unattributed: 0 };
 
     for (const r of rs) {
-      input += r.input; cached += r.cached;
+      // 复审 R11（片D P2）：字段级 isFinite 守卫——坏字段记录按 0 计，不再 NaN 污染
+      const ri = Number.isFinite(r.input) ? r.input : 0;
+      const rc = Number.isFinite(r.cached) ? r.cached : 0;
+      const rm = Number.isFinite(r.missTok) ? r.missTok : 0;
+      input += ri; cached += rc;
       const isExpected = EXPECTED_MISS.has(r.missKind);
 
       if (isExpected) {
-        expectedMissTok += r.missTok;
+        expectedMissTok += rm;
       } else {
-        anomalyMissTok += r.missTok;
-        if (HOST_MISS.has(r.missKind)) { hostMissTok += r.missTok; byOwner.host += r.missTok; }
-        else if (UPSTREAM_MISS.has(r.missKind)) { upstreamMissTok += r.missTok; byOwner.upstream += r.missTok; }
-        else if (ENV_MISS.has(r.missKind)) { envMissTok += r.missTok; byOwner.environment += r.missTok; }
-        else if (WANJUAN_MISS.has(r.missKind)) { byOwner.wanjuan += r.missTok; }
-        else { byOwner.unattributed += r.missTok; }
+        anomalyMissTok += rm;
+        if (HOST_MISS.has(r.missKind)) { hostMissTok += rm; byOwner.host += rm; }
+        else if (UPSTREAM_MISS.has(r.missKind)) { upstreamMissTok += rm; byOwner.upstream += rm; }
+        else if (ENV_MISS.has(r.missKind)) { envMissTok += rm; byOwner.environment += rm; }
+        else if (WANJUAN_MISS.has(r.missKind)) { byOwner.wanjuan += rm; }
+        else { byOwner.unattributed += rm; }
       }
     }
 

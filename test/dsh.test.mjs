@@ -3183,6 +3183,20 @@ test('v0.10.2 P3-4：compaction 服务缺失时 emergency 折叠块收敛为 fai
 
 // ===== v0.10.2 复审 R6/R8 补钉（第六轮片E 漏钉扫描） =====
 
+test('v0.10.2 R11：too long 收紧——非超窗口错误不误判 skip 终态', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    ctx.compaction = { compactRegion: async () => { throw new Error('request took too long'); } };
+    apply(ctx, { dir, shadowMode: false });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 1, time: 1000,
+      data: { id: 'u1', role: 'user', content: 'hi', tok: 10 } });
+    await ctx._wj._toolCompress({ ids: ['u1'], summary: '收紧钉' });
+    const st = ctx._wj.getOrCreate('s1').bridgeStatus.b1;
+    assert.equal(st.status, 'failed', `"took too long"（无 token/context 字样）应落 failed 而非 skip 终态：${JSON.stringify(st)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('v0.10.2 R10：解锁重试撞终态错误按终态分类（不再僵尸 pending 绕过冷却）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
   try {

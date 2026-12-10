@@ -46,12 +46,13 @@ export function createWanjuan({
   readOnly, // v0.8.0 根锁：只读降级实例
   nudgeOptions,
   compactionThreshold,
+  onWarn, // 复审 R11（片C2 ③）：estimator loud warn 透传——缺省 noop 使生产路径 warn 不可见
 } = {}) {
   if (!dir) throw new Error('createWanjuan: dir 必填');
 
   const store = new Store({ dir, segBytes, readOnly });
   const ledger = new Ledger({ store, compactionThreshold });
-  const estimator = new Estimator({ models });
+  const estimator = new Estimator({ models, onWarn });
   // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
   // 调用方补设，绕过 dsh 直接装配时只读落盘契约会被破坏
   if (readOnly) estimator.readOnly = true;

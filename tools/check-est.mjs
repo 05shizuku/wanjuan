@@ -10,7 +10,11 @@ if (!f || !existsSync(f)) {
 const lines = readFileSync(f, 'utf8').split('\n').filter(Boolean);
 const rows = [];
 for (const line of lines) {
-  try { rows.push(JSON.parse(line)); } catch {}
+  // 复审 R11（片D P3）：对象类型守卫对齐 diagnose.readAll R10 硬化——标量/数组行不再计入记录
+  try {
+    const o = JSON.parse(line);
+    if (o && typeof o === 'object' && !Array.isArray(o)) rows.push(o);
+  } catch {}
 }
 console.log('总记录数:', rows.length, `(跳过坏行 ${lines.length - rows.length})`);
 if (rows.length === 0) process.exit(0);

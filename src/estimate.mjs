@@ -30,7 +30,14 @@ export class Estimator {
   _lookupModel(provider, model) {
     const p = this.models[provider];
     if (!p || !p[model]) {
-      this._warn(`模型窗口未知: ${provider}/${model}，按 128K 保守预算`);
+      // 复审 R11（片C2 ①）：unknown-model warn 同款节流（DEFAULT_MODELS={} 降级时
+      // estimate 双查 + fits 复调每轮最多 4 条重复 warn 刷屏）；degrade 本身有去重
+      this._unknownModelWarned = this._unknownModelWarned ?? new Set();
+      const wkey = `${provider}/${model ?? ''}`;
+      if (!this._unknownModelWarned.has(wkey)) {
+        this._unknownModelWarned.add(wkey);
+        this._warn(`模型窗口未知: ${provider}/${model}，按 128K 保守预算`);
+      }
       this._degrade('unknown-model');
       return { window: UNKNOWN_WINDOW, output: UNKNOWN_OUTPUT, khatPrior: 1.0 };
     }
@@ -156,7 +163,12 @@ export class Estimator {
         try {
           const disk = JSON.parse(readFileSync(this.calibFile, 'utf8'));
           const src = (disk && typeof disk === 'object' && disk.records && typeof disk.records === 'object') ? disk.records : disk;
-          if (src) for (const [k, v] of Object.entries(src)) obj.records[k] = v;
+          if (src) for (const [k, v] of Object.entries(src)) {
+            // 复审 R11（片C2 ②）：并入前套用 attach 同款形状/域校验——坏条目不再原样
+            // 抄回永不清除（读侧 attach 校验自愈仍保留，双保险）
+            if (v && typeof v === 'object' && Number.isFinite(v.khatObserved) && v.khatObserved >= 0.5 && v.khatObserved <= 5.0
+              && Number.isInteger(v.n) && v.n >= 0) obj.records[k] = v;
+          }
         } catch {}
         for (const [k, v] of this.calib) obj.records[k] = v;
         // 复审 R9（片A P2-1）：tmp 名唯一化——对齐 store.writeBlock 范式
@@ -229,8 +241,9 @@ export class Estimator {
 
   fits(request, { provider, model, nudgeReserve = 0 }) {
     const r = this.estimate(request, { provider, model });
-    if (nudgeReserve < 0) {
-      this._warn(`nudgeReserve 为负: ${nudgeReserve}`);
+    // 复审 R11（片C2 ④）：NaN 与负值同款防护（NaN<0 为 false 曾穿透 → fits 恒 false 零 degrade）
+    if (!Number.isFinite(nudgeReserve) || nudgeReserve < 0) {
+      this._warn(`nudgeReserve 非法: ${nudgeReserve}`);
       this._degrade('bad-nudge-reserve');
       nudgeReserve = 0;
     }

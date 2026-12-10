@@ -178,3 +178,27 @@ test('recordPromote：父块 atRange = children 并集', () => {
     assert.deepEqual(l.blocks.get('b3').atRange, [100, 300]);
   } finally { cleanup(); }
 });
+
+// ===== v0.10.2 复审 R11（片A）：混合态 ids 并集 =====
+
+test('_apply/_compactionEvents：同块多 fold 混合态 ids 并集（R11 片A P2）', () => {
+  const { store, cleanup } = fresh();
+  try {
+    const l = new Ledger({ store });
+    for (const id of ['mA', 'mB', 'mC']) l.recordMsg({ id, tok: 10, at: 1 });
+    // 崩溃混合态模拟：同块两次 fold——fold1 新格式带 ids [mA]，fold2 旧格式（无 ids）
+    // 直接 store.append 绕过 recordFold 校验（崩溃半途态的真实形态）
+    store.append({ k: 'fold', block: 'b1', ids: ['mA'], range: ['mA', 'mA'], srcTok: 10, sumTok: 2, tier: 1, rawRef: 'r1' });
+    store.append({ k: 'fold', block: 'b1', range: ['mB', 'mC'], srcTok: 20, sumTok: 4, tier: 1, rawRef: 'r1' });
+    const l2 = new Ledger({ store });
+    // 内存视图：_apply 合并后 b1 的 ids 应为并集（旧实现 ev.ids 覆盖为 undefined→回退 [mA]）
+    assert.deepEqual([...l2.blocks.get('b1').ids].sort(), ['mA', 'mB', 'mC'], '_apply ids 应为并集');
+    // 极简流：fold 事件 ids 覆盖全部 folded 消息（旧实现 mB/mC 蒸发、unfold 不可恢复）
+    const foldEv = l2._compactionEvents().find((e) => e.k === 'fold' && e.block === 'b1');
+    assert.ok(foldEv, '极简流 fold 事件存在');
+    assert.deepEqual([...new Set(foldEv.ids)].sort(), ['mA', 'mB', 'mC'], '压缩流 ids 应为并集');
+    // unfold 后全部复活（混合态消息不再卡 folded）
+    l2.recordUnfold({ block: 'b1', why: 'repair' });
+    assert.deepEqual(l2.getActiveMessages().map((m) => m.id).sort(), ['mA', 'mB', 'mC'], 'unfold 应复活全部成员');
+  } finally { cleanup(); }
+});

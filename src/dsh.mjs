@@ -227,7 +227,14 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
           console.warn(`[wanjuan] owner.json 写入失败（收编归属未持久化，将重试）：${e.message}`);
         }
       }
-      const wj = createWanjuan({ dir: sessionDir, compactionThreshold: this.config?.compactionThreshold, readOnly: this.readOnly }); // v0.8.0 根锁：只读降级透传
+      // 复审 R11（片C2 ③）：estimator loud warn 接入 pushLog——calib 损坏/模型条目非法
+      // 等信号在生产路径可见（此前 createWanjuan 缺省 noop，仅测试可见）
+      const wj = createWanjuan({
+        dir: sessionDir,
+        compactionThreshold: this.config?.compactionThreshold,
+        readOnly: this.readOnly, // v0.8.0 根锁：只读降级透传
+        onWarn: (msg) => this.pushLog('warn', msg),
+      });
       // v0.9.0-m5.9（复审 R6-P2-1）：orphan-mut 信号消费——重放发现的孤儿突变 loud 一次
       // （compactNow 会清 degraded，构造后立即查是唯一可靠窗口）
       if (wj.ledger.getDegraded().includes('orphan-mut')) {

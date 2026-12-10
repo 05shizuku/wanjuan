@@ -108,6 +108,7 @@ export class Store {
     if (this.readOnly) throw new Error('wanjuan: 只读实例拒绝写入（根目录锁被其他进程持有）');
     let clean = ev;
     let line;
+    let sanitizeNote = ''; // 复审 R11（片A P3）：消毒失败原因在 catch(e) 作用域可见——e2 不可见曾致 warn 恒 '[unstringifiable]'
     try {
       line = JSON.stringify(ev) + '\n';
     } catch (e) {
@@ -119,11 +120,12 @@ export class Store {
         // 骨架的 JSON.stringify 会二次抛错冒泡出 append，兜底自身不得有洞；
         // R7（片1 P2-1 实测复现）：属性求值本身（ev 是 get+ownKeys 双抛 Proxy）也须在
         // try 内——求值发生在调用之外则 catch 形同虚设，thunk 化彻底闭环
+        sanitizeNote = String(e2?.message ?? e2);
         clean = {
           k: _safeStr(() => ev?.k),
           id: _safeStr(() => ev?.id),
           degraded: 'unserializable-event',
-          note: _safeStr(() => e2?.message ?? e2),
+          note: sanitizeNote,
         };
         line = JSON.stringify(clean) + '\n';
       }
@@ -132,7 +134,7 @@ export class Store {
       // R9（片A P3-1）：onWarn 自身也包 try/catch——自定义 onWarn 抛错时骨架事件已
       // 构造但未写入，异常冒泡会打破「事件永不陪葬」承诺（第三冒泡点）
       try {
-        this.onWarn(`事件 k=${_safeStr(() => ev?.k) ?? '?'}（id=${_safeStr(() => ev?.id) ?? '?'}）含不可序列化值（${_safeStr(() => e2?.message ?? e2)}），已消毒降级入账`);
+        this.onWarn(`事件 k=${_safeStr(() => ev?.k) ?? '?'}（id=${_safeStr(() => ev?.id) ?? '?'}）含不可序列化值（${_safeStr(() => sanitizeNote || (e?.message ?? e))}），已消毒降级入账`);
       } catch {}
     }
     this._rotateIfNeeded(Buffer.byteLength(line));
@@ -254,7 +256,18 @@ export class Store {
   compact(events) {
     // v0.8.0 根锁：只读实例拒绝重写 0000 卷（会与持锁实例的账本分裂）
     if (this.readOnly) throw new Error('wanjuan: 只读实例拒绝对数压缩（根目录锁被其他进程持有）');
-    const body = events.map((ev) => JSON.stringify(ev) + '\n').join('');
+    // 复审 R11（片A P3-3）：compact 与 append 同款消毒兜底——append 正常路径返回宿主
+    // 原引用，宿主事后原地突变 content（BigInt/循环引用）会让重序列化抛错
+    //（rename 前非破坏、失败可重试；消毒后与盘上历史一致）
+    let body;
+    try {
+      body = events.map((ev) => JSON.stringify(ev) + '\n').join('');
+    } catch {
+      body = events.map((ev) => {
+        try { return JSON.stringify(ev) + '\n'; }
+        catch { return JSON.stringify(this._sanitize(ev)) + '\n'; }
+      }).join('');
+    }
     // v0.7.6 P0-1(C2)：原子重写——裸 writeFileSync 先截断后写，崩溃撕裂即账本损坏，
     // 默认 100MB 单卷下 archive 为空、无副本可恢复。与 writeRaw 同款：tmp+fsync+rename。
     const target = this._segPath(0);

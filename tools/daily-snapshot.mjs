@@ -6,7 +6,7 @@
 //   2. <dir>/requests.jsonl + sessions/*/requests.jsonl —— degraded 频次 / 极端会话 k̂ 尾部
 //   3. <dir>/models-calib.json + wanjuan.lock + calib.json（根目录与 sessions/ 两处形态都扫）
 // 用法：node tools/daily-snapshot.mjs <数据目录>（目录必填：argv 或环境变量 WANJUAN_DATA_DIR）
-import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const dir = process.argv[2] ?? process.env.WANJUAN_DATA_DIR;
@@ -77,11 +77,15 @@ console.log(`[趋势·近7天] 注入=${recent7Counts.已注入} 接受=${recent
 // ---- 1c. 验收16：降级率漂移（周环比 >20% 告警）+ 验收15：可感知故障计数 ----
 const reqFilesAll = [];
 if (existsSync(join(dir, 'requests.jsonl'))) reqFilesAll.push(join(dir, 'requests.jsonl'));
+// 复审 R11（片D P3）：withFileTypes + try 同款守卫（sessions 为文件/含杂散文件不崩）
+let snapshotSessionEntries = [];
 if (existsSync(join(dir, 'sessions'))) {
-  for (const d of readdirSync(join(dir, 'sessions'))) {
-    const f = join(dir, 'sessions', d, 'requests.jsonl');
-    if (existsSync(f)) reqFilesAll.push(f);
-  }
+  try { snapshotSessionEntries = readdirSync(join(dir, 'sessions'), { withFileTypes: true }); } catch { snapshotSessionEntries = []; }
+}
+for (const e of snapshotSessionEntries) {
+  if (!e.isDirectory()) continue;
+  const f = join(dir, 'sessions', e.name, 'requests.jsonl');
+  if (existsSync(f)) reqFilesAll.push(f);
 }
 let recentDeg = 0, recentRec = 0, prevDeg = 0, prevRec = 0;
 {
@@ -120,11 +124,15 @@ console.log(`[验收15·可感知故障（代理）] 近7天 ${incidents} 次（
 const reqFiles = [];
 if (existsSync(join(dir, 'requests.jsonl'))) reqFiles.push(join(dir, 'requests.jsonl'));
 const sessDir = join(dir, 'sessions');
+// 复审 R11（片D P3）：withFileTypes + try 同款守卫
+let perSessionEntries = [];
 if (existsSync(sessDir)) {
-  for (const d of readdirSync(sessDir)) {
-    const f = join(sessDir, d, 'requests.jsonl');
-    if (existsSync(f)) reqFiles.push(f);
-  }
+  try { perSessionEntries = readdirSync(sessDir, { withFileTypes: true }); } catch { perSessionEntries = []; }
+}
+for (const e of perSessionEntries) {
+  if (!e.isDirectory()) continue;
+  const f = join(sessDir, e.name, 'requests.jsonl');
+  if (existsSync(f)) reqFiles.push(f);
 }
 let clipCount = 0, degradedTotal = 0, recTotal = 0;
 const perSession = [];
@@ -180,8 +188,12 @@ try {
 let calibSessions = 0;
 if (existsSync(join(dir, 'calib.json'))) calibSessions += 1; // owner 收编形态：根目录即会话目录
 if (existsSync(sessDir)) {
-  for (const d of readdirSync(sessDir)) {
-    if (existsSync(join(sessDir, d, 'calib.json'))) calibSessions += 1;
+  // 复审 R11（片D P3）：withFileTypes + try 同款守卫
+  let calibEntries = [];
+  try { calibEntries = readdirSync(sessDir, { withFileTypes: true }); } catch { calibEntries = []; }
+  for (const e of calibEntries) {
+    if (!e.isDirectory()) continue;
+    if (existsSync(join(sessDir, e.name, 'calib.json'))) calibSessions += 1;
   }
 }
 console.log(`  sessions calib.json: ${calibSessions} 处（含根目录收编形态；baseline 持久化覆盖面）`);
