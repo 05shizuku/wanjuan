@@ -98,9 +98,11 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
   return { input: 0, cached: 0, degraded: 'usage-shape-unknown' };
 }
 
-function recordOne(wj, message, at, seq, plugin = null, sid = null) {
+function recordOne(wj, message, at, seq, plugin = null, sid = null, tokenizerCtx = null) {
   if (!message) return;
   const id = message.id ?? nextMsgId();
+  // 复审 R11（片M6-E P2）：tokenizerCtx = {provider, model}——M6 精确计数的透传链
+  //（未传时 estimateTok 走 fallback，注册适配器即死开关）
   // M4：宿主突变吸收——同一 id 重复投递且内容变化时走 mut 事件（追加，绝不改写历史）
   const existing = wj.ledger.messages.get(id);
   if (existing && existing.status === 'active' && message.content !== undefined) {
@@ -108,7 +110,7 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null) {
     try { oldC = JSON.stringify(existing.ev.content ?? null); newC = JSON.stringify(message.content ?? null); } catch {}
     if (oldC !== null && newC !== null && oldC !== newC) {
       try {
-        wj.ledger.recordMut({ id, at: at ?? Date.now(), bytes: Buffer.byteLength(newC), content: message.content, tok: estimateTok(message.content) });
+        wj.ledger.recordMut({ id, at: at ?? Date.now(), bytes: Buffer.byteLength(newC), content: message.content, tok: estimateTok(message.content, tokenizerCtx ?? {}) });
         if (plugin && sid) plugin._mutObservedAt?.set(sid, Date.now()); // v0.9.0-m5.7：突变观测打点（rewrite 归因信号）
         return;
       } catch (e) {
@@ -127,9 +129,9 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null) {
     // estimateTok 回退——与 normalizeUsage.num() 同型加固）
     tok: (() => {
       const t = message.tok;
-      if (t === undefined || t === null || t === '' || typeof t === 'boolean' || Array.isArray(t)) return estimateTok(message.content);
+      if (t === undefined || t === null || t === '' || typeof t === 'boolean' || Array.isArray(t)) return estimateTok(message.content, tokenizerCtx ?? {});
       const n = Number(t);
-      return Number.isFinite(n) && n >= 0 ? n : estimateTok(message.content);
+      return Number.isFinite(n) && n >= 0 ? n : estimateTok(message.content, tokenizerCtx ?? {});
     })(),
     content: message.content,
     role: message.role,
@@ -1516,15 +1518,25 @@ export function apply(ctx, config = {}) {
       //   assistant/message  → data.message + data.usage（provider/model 在 message.source）
       //   tool/result        → data.message（ToolResultMessage）
       if (ev.type === 'user/message') {
-        recordOne(wj, ev.data, ev.time, ev.seq, plugin, sessionId);
+        // 复审 R11（片M6-E P2）：tokenizer 透传链——user/tool 场景无本条 source，
+        // 用会话最近已知 provider/model（_lastUsageRecord）；无已知值时 estimateTok
+        // 走 fallback（与未接线等价，不劣化）
+        const lastU = plugin._lastUsageRecord?.get(sessionId);
+        recordOne(wj, ev.data, ev.time, ev.seq, plugin, sessionId,
+          lastU?.provider ? { provider: lastU.provider, model: lastU.model ?? '' } : null);
       } else if (ev.type === 'assistant/message') {
-        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId);
+        // 复审 R11（片M6-E P2）：assistant 场景 source 直供精确 provider/model
+        const src6 = ev.data?.message?.source ?? {};
+        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId,
+          src6.provider ? { provider: src6.provider, model: src6.model ?? '' } : null);
         if (ev.data?.usage) {
           const src = ev.data.message?.source ?? {};
           recordUsage(wj, ev.data.usage, src.provider, src.model, sessionId);
         }
       } else if (ev.type === 'tool/result') {
-        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId);
+        const lastU = plugin._lastUsageRecord?.get(sessionId);
+        recordOne(wj, ev.data?.message, ev.time, ev.seq, plugin, sessionId,
+          lastU?.provider ? { provider: lastU.provider, model: lastU.model ?? '' } : null);
       } else if (ev.type === 'turn/end') {
         // ==========================================
         // M3 核心引擎：在一轮对话彻底结束后，进行水位检查

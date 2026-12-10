@@ -63,13 +63,18 @@ const _modelTokenizers = new Map();
 const _tokenizerStats = { exact: 0, fallback: 0, errors: 0 };
 
 function _tokenizerKey(provider, model) {
-  return `${String(provider ?? '').trim()}/${String(model ?? '').trim()}`;
+  // 复审 R11（片M6-T P3）：JSON 编码消除 '/' 裸拼接碰撞——('openrouter','anthropic/claude')
+  // 与 ('openrouter/anthropic','claude') 曾生成相同 key（误命中致精确计数假象）
+  return JSON.stringify([String(provider ?? '').trim(), String(model ?? '').trim()]);
 }
 
 export function registerModelTokenizer(provider, model, countTokens) {
   if (typeof countTokens !== 'function') throw new TypeError('countTokens 必须是同步函数');
   const key = _tokenizerKey(provider, model);
-  if (key === '/') throw new TypeError('provider/model 不能为空');
+  const [p, m] = JSON.parse(key);
+  // 复审 R11（片M6-T P3）：双非空校验——空 model 死注册曾让 registered 虚高
+  //（诊断显示已生效，实际查询守卫 provider && model 永不命中、恒走 fallback）
+  if (!p || !m) throw new TypeError('provider/model 不能为空（trim 后须为非空字符串）');
   _modelTokenizers.set(key, countTokens);
   return () => _modelTokenizers.delete(key);
 }
@@ -116,8 +121,17 @@ function _estimateString(s) {
  *   3. 其他（null/undefined/空串）：返回 1（最小非零值）
  */
 export function estimateTok(content, { provider, model } = {}) {
-  const text = typeof content === 'string' ? content : Array.isArray(content) ? extractText(content) : '';
-  const images = Array.isArray(content) ? countImages(content) : 0;
+  // 复审 R11（片M6-X P3）：块属性 getter 抛错（Proxy 陷阱/抛错 getter）穿透事件链——
+  // 提取段整体包 try 回退最小值（环检测不抛错已确认，此处防的是属性访问器）
+  let text = '';
+  let images = 0;
+  try {
+    text = typeof content === 'string' ? content : Array.isArray(content) ? extractText(content) : '';
+    images = Array.isArray(content) ? countImages(content) : 0;
+  } catch {
+    _tokenizerStats.errors++;
+    return 1;
+  }
   const fallback = () => {
     _tokenizerStats.fallback++;
     return Math.max(1, _estimateString(text) + images * 1100);
@@ -127,12 +141,20 @@ export function estimateTok(content, { provider, model } = {}) {
     if (tokenizer) {
       try {
         const n = tokenizer(text);
-        if (Number.isSafeInteger(n) && n >= 0) {
+        // 复审 R11（片M6-T P2）：异步返回（async 函数通过 typeof function 校验）被丢弃
+        // 的 Promise 无 catch 兜底——reject 时 unhandledRejection 带崩宿主（Node ≥15
+        // 默认 throw）。同步契约：Promise 结果放弃（防未处理拒绝）+ errors 计数
+        if (n && typeof n.then === 'function') { n.catch(() => {}); _tokenizerStats.errors++; }
+        else if (Number.isSafeInteger(n) && n >= 0) {
           _tokenizerStats.exact++;
           // 图片 token 取决于模型、分辨率和宿主预处理，不能伪装成精确文本 tokenizer 结果。
-          return Math.max(1, n + images * 1100);
+          // 复审 R11（片M6-X P2）：精确路径同受 1e9 上限钳制（Number.isSafeInteger 放行
+          // 1e15 级返回值直通入账，与 estimate.mjs 的 tok 防线不一致）
+          const capped = Math.min(n, 1e9);
+          return Math.max(1, capped + images * 1100);
+        } else {
+          _tokenizerStats.errors++;
         }
-        _tokenizerStats.errors++;
       } catch {
         _tokenizerStats.errors++;
       }
