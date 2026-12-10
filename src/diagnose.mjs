@@ -20,9 +20,11 @@ const ENV_MISS = new Set(['restart', 'abort']); // v0.9.0-m5.7：环境类（进
 export function classifyMiss({ usage, est, divergeAt = null, baseline = 0, context = {} } = {}) {
   if (!usage) return 'unattributed';
   // 复审 R11（片D P3-1）：typeof NaN === 'number' 漏 NaN——非有限值同归 unattributed
-  //（record 落盘侧已钳 0，此处保证归因链一致）
-  if (!Number.isFinite(usage.input_tokens)) return 'unattributed';
-  if (!Number.isFinite(usage.cached)) return 'unattributed';
+  //（record 落盘侧已钳 0，此处保证归因链一致）。
+  // 复审 R11（片E2b P3）：负值同拦（与 summarize >=0 双拦对齐）——负 cached 会让
+  // missTok 虚增并误标 ttl-suspect 冤枉上游
+  if (!Number.isFinite(usage.input_tokens) || usage.input_tokens < 0) return 'unattributed';
+  if (!Number.isFinite(usage.cached) || usage.cached < 0) return 'unattributed';
   const missTok = Math.max(0, usage.input_tokens - usage.cached);
   if (missTok === 0) return 'new';
   // —— 确定性信号 ——

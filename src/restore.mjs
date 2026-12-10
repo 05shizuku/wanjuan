@@ -1,5 +1,6 @@
 // src/restore.mjs
 import { join, resolve, sep } from 'node:path';
+import { existsSync } from 'node:fs';
 import { BlockError } from './blocks.mjs';
 
 export class Restorer {
@@ -8,12 +9,24 @@ export class Restorer {
     this.blocks = blocks;
   }
 
-  decompress(blockId, mode = 'context') {
+  decompress(blockId, mode = 'context', _visited = null) {
     // v0.7.7 P2-1(D)：blockId 白名单——模型可传 ../ 构造路径穿越读目录外文件；
     // 块 id 本来就是 b<数字> 生成，不匹配直接拒绝（在 API 边界拦截，工具层免重复校验）。
     if (!/^b\d+$/.test(String(blockId ?? ''))) {
       throw new BlockError('BAD_BLOCK_ID', `blockId 必须是 b<数字> 形式（如 b1），已拒绝：${String(blockId).slice(0, 40)}`);
     }
+    // 复审 R11（片E2a P3）：mode 校验前置——未知 mode 曾延迟到递归叶子才抛（或全 gone
+    // 父块静默 null），同一非法入参三种结局行为不对称
+    if (mode !== 'context' && mode !== 'file') {
+      throw new BlockError('BAD_MODE', `未知的 decompress mode: ${mode}（须为 context 或 file）`);
+    }
+    // 复审 R11（片E2a P3）：promote 环保护——手编/损坏账本含环状 promote（b1↔b2）时
+    // 递归曾无限栈溢出抛裸 RangeError；visited 集合截断并带 code 报环链
+    const visited = _visited ?? new Set();
+    if (visited.has(blockId)) {
+      throw new BlockError('PROMOTE_CYCLE', `promote 层级含环（${[...visited, blockId].join('→')}）——账本损坏，请检查 promote 事件`);
+    }
+    visited.add(blockId);
     const block = this.ledger.getBlock(blockId);
     if (!block) {
       throw new BlockError('BLOCK_NOT_FOUND', `块 ${blockId} 不存在于账本中`);
@@ -34,7 +47,7 @@ export class Restorer {
         const paths = [];
         for (const childId of block.children) {
           if (!this.ledger.getBlock(childId)) continue;
-          const r = this.decompress(childId, 'file');
+          const r = this.decompress(childId, 'file', visited);
           if (Array.isArray(r)) paths.push(...r);
           else if (typeof r === 'string') paths.push(r);
           // null（子父块全 gone）静默 skip
@@ -44,7 +57,7 @@ export class Restorer {
       const allMsgs = [];
       for (const childId of block.children) {
         if (!this.ledger.getBlock(childId)) continue; // 已展开的子块跳过
-        const r = this.decompress(childId, mode);
+        const r = this.decompress(childId, mode, visited);
         // 复审 R11（片D P1-1）：context 模式同款字符串守卫（file 模式 C-P1-4 已修，此处
         // 漏修）——子块为父块且其 children 全部已 unfold 时 decompress 返回幂等提示
         // 字符串，spread 拆成单字符混入消息流直达模型；null（子父块全 gone）静默 skip
@@ -78,9 +91,12 @@ export class Restorer {
       if (!norm(resolve(rawPath)).startsWith(norm(prefix))) {
         throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(block.rawRef).slice(0, 80)}`);
       }
+      // 复审 R11（片E2a P3）：与 readRaw 的 RAW_MISSING 检查对齐——file 模式对已删除
+      // 的 raw 不再静默返回死路径（模型需多一轮失败调用且得不到 reconcile 指引）
+      if (!existsSync(rawPath)) {
+        throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${rawPath}），请运行 reconcile`);
+      }
       return rawPath;
-    } else {
-      throw new Error(`未知的 decompress mode: ${mode}`);
     }
   }
 
@@ -91,6 +107,8 @@ export class Restorer {
   // 性能注记（复审 R6-P3-②）：全表扫描 O(全部消息)，unfold 低频路径可接受；父块递归为 O(子块数×全量)。
   // 返回 { needed, filled }（R12-P3-2）：needed=缺 content 的活跃消息数，filled=成功回灌数——
   // 部分成功（raw 坏行/缺行）由调用方披露给模型/操作者。
+  // 复审 R11（片E2a P3）：注——生产披露走 dsh.mjs wj_unfold 的独立算法（按 blockRec.ids
+  // 全量重算 missingContent），本返回值仅供诊断/测试消费，勿误以为改此处即可改披露。
   enrichFromRaw(rawMsgs) {
     const rawById = new Map((rawMsgs ?? []).filter((r) => r && typeof r === 'object').map((r) => [r.id, r]));
     let needed = 0, filled = 0;
@@ -115,6 +133,9 @@ export class Restorer {
     // v0.9.0-m5.6（复审 C-P2-7）：非字符串 query 抛 BlockError（原 toLowerCase TypeError 无类型信息）
     if (typeof query !== 'string') throw new BlockError('BAD_QUERY', `query 必须是字符串，收到：${typeof query}`);
     const q = query.toLowerCase();
+    // 复审 R11（片E2a P3）：空 query 全量匹配无意义（''.includes('') 恒真，长账本
+    // 一次调用返回全部块 JSON）——空串返回空结果
+    if (q.trim() === '') return { matches: [], metaErrors: [] };
     const blocks = this.ledger.listBlocks();
     const matches = [];
     const metaErrors = []; // v0.8.3 R1b：meta 读失败不再静默吞块——调用方必须看到排除名单
@@ -130,8 +151,12 @@ export class Restorer {
       const inTopics = topicsArr.some((t) => typeof t === 'string' && t.toLowerCase().includes(q));
       if (inSummary || inTopics) {
         matches.push({
-          id: b.id, tier: b.tier, summary: meta.summary,
-          topics: meta.topics, srcTok: b.srcTok, sumTok: b.sumTok,
+          id: b.id, tier: b.tier,
+          // 复审 R11（片E2a P3）：matches 侧同款清洗——损坏 meta 的脏值不再以原始形态
+          // 直达模型（匹配侧已清洗，输出侧漏了另一半）
+          summary: typeof meta.summary === 'string' ? meta.summary : '',
+          topics: Array.isArray(meta.topics) ? meta.topics.filter((t) => typeof t === 'string') : [],
+          srcTok: b.srcTok, sumTok: b.sumTok,
         });
       }
     }
