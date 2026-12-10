@@ -54,23 +54,25 @@ export function createWanjuan({
   if (!dir) throw new Error('createWanjuan: dir 必填');
 
   // 复审 R11（片C ⑥）：Store 支持却未传 onWarn——透传补全（store 落盘失败 warn 不再仅 console）
-  // 复审 R11（片E1a P3）：segBytes/compactionThreshold null 穿透同修（null → undefined 走默认参数）
-  const store = new Store({ dir, segBytes: segBytes ?? undefined, readOnly, onWarn });
-  const ledger = new Ledger({ store, compactionThreshold: compactionThreshold ?? undefined });
+  // 复审 R11（片E1a P3）+ R12（片C P3）：可空参数穿透族同修——null 用 ?? 兜，
+  // 0/''/NaN 用正数校验兜（segBytes=0 每事件滚新卷、compactionThreshold=0 首事件即归并）
+  const safeSegBytes = (Number.isFinite(segBytes) && segBytes > 0) ? segBytes : undefined;
+  const safeThreshold = (Number.isFinite(compactionThreshold) && compactionThreshold > 0) ? compactionThreshold : undefined;
+  const store = new Store({ dir, segBytes: safeSegBytes, readOnly, onWarn });
+  const ledger = new Ledger({ store, compactionThreshold: safeThreshold });
   // 复审 R11（片C P2-1）：显式 models:null 穿透两层默认参数（?? 恰好兜住 null）
   const estimator = new Estimator({ models: models ?? DEFAULT_MODELS, onWarn });
   // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
   // 调用方补设，绕过 dsh 直接装配时只读落盘契约会被破坏
   if (readOnly) estimator.readOnly = true;
   const diagnoser = new Diagnoser({ dir, readOnly });
-  const blocks = new BlocksManager({ store });
+  const blocks = new BlocksManager({ store, onWarn }); // 复审 R12（片C P3）：坏行 warn 接入透传族
   const compressor = new Compressor({ ledger, blocks });
   const restorer = new Restorer({ ledger, blocks });
-  // 复审 R11（片E1a P3）：可空参数 null 穿透族与 models 同修——
-  // nudgeOptions:null 解构崩、segBytes:null 每事件滚新卷、compactionThreshold:null 每构造过度归并
+  // 复审 R11（片E1a P3）：nudgeOptions null 穿透同修（null 解构崩）
   const nudge = new NudgeManager(nudgeOptions ?? {});
-  
-  return { 
+
+  return {
     dir, store, ledger, estimator,
     diagnoser, blocks, compressor, restorer,
     nudge

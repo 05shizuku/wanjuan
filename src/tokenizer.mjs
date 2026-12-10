@@ -120,20 +120,25 @@ function _estimateString(s) {
  *   2. ContentBlock[]：拼接 text 与 tool-call 的 name+arguments 后估算
  *   3. 其他（null/undefined/空串）：返回 1（最小非零值）
  */
-export function estimateTok(content, { provider, model } = {}) {
+export function estimateTok(content, opts) {
   // 复审 R11（片M6-X P3）：块属性 getter 抛错（Proxy 陷阱/抛错 getter）穿透事件链——
-  // 提取段整体包 try 回退最小值（环检测不抛错已确认，此处防的是属性访问器）
+  // 提取段整体包 try 回退已提取部分（环检测不抛错已确认，此处防的是属性访问器）。
+  // 复审 R12（片A P3）：公开签名对 null/标量 opts 设防（解构 null 曾抛 TypeError）；
+  // catch 回退 fallback 保留已提取部分（旧写法 return 1 丢弃多图消息的 N*1100，低估）
+  const { provider, model } = opts ?? {};
   let text = '';
   let images = 0;
+  let extracted = false;
   try {
     text = typeof content === 'string' ? content : Array.isArray(content) ? extractText(content) : '';
     images = Array.isArray(content) ? countImages(content) : 0;
+    extracted = true;
   } catch {
     _tokenizerStats.errors++;
-    return 1;
   }
   const fallback = () => {
     _tokenizerStats.fallback++;
+    if (!extracted) return 1;
     return Math.max(1, _estimateString(text) + images * 1100);
   };
   if (text.length > 0 && provider && model) {
@@ -144,7 +149,7 @@ export function estimateTok(content, { provider, model } = {}) {
         // 复审 R11（片M6-T P2）：异步返回（async 函数通过 typeof function 校验）被丢弃
         // 的 Promise 无 catch 兜底——reject 时 unhandledRejection 带崩宿主（Node ≥15
         // 默认 throw）。同步契约：Promise 结果放弃（防未处理拒绝）+ errors 计数
-        if (n && typeof n.then === 'function') { n.catch(() => {}); _tokenizerStats.errors++; }
+        if (n && typeof n.then === 'function') { Promise.resolve(n).catch(() => {}); _tokenizerStats.errors++; } // R12（片A P3）：Promise.resolve 包裹覆盖无 catch 方法的自定义 thenable
         else if (Number.isSafeInteger(n) && n >= 0) {
           _tokenizerStats.exact++;
           // 图片 token 取决于模型、分辨率和宿主预处理，不能伪装成精确文本 tokenizer 结果。

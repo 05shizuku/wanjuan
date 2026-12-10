@@ -639,7 +639,8 @@ test('v0.9.0-m5.9：切窗主动预警——窗口收缩 >25% 大声告知（模
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
     apply(ctx, { dir, shadowMode: false });
-    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 200_000, at: Date.now() });
+    const wkey = JSON.stringify(['deepseek', 'deepseek-chat']); // 复审 R12：key 改 JSON 编码
+    ctx._wj._windowCache.set(wkey, { w: 200_000, at: Date.now() });
     for (let i = 1; i <= 25; i++) {
       eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `m${i}`, tok: 10 } });
     }
@@ -649,7 +650,7 @@ test('v0.9.0-m5.9：切窗主动预警——窗口收缩 >25% 大声告知（模
     });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 99, data: { turn: 1 } });
     assert.equal(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), false, '前置：首turn建立基线不预警');
-    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 100_000, at: Date.now() });
+    ctx._wj._windowCache.set(wkey, { w: 100_000, at: Date.now() });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 100, time: 100, data: { turn: 2 } });
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), '窗口 200K→100K（-50%）应预警');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -660,7 +661,8 @@ test('v0.9.0-m5.9：切窗基线生命周期——fallback 中间态不洗基线
   try {
     const { ctx, eventHandlers } = freshCtx(dir);
     apply(ctx, { dir, shadowMode: false });
-    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 200_000, at: Date.now() });
+    const wkey = JSON.stringify(['deepseek', 'deepseek-chat']); // 复审 R12：key 改 JSON 编码
+    ctx._wj._windowCache.set(wkey, { w: 200_000, at: Date.now() });
     for (let i = 1; i <= 25; i++) {
       eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: i, data: { id: `u${i}`, role: 'user', content: `m${i}`, tok: 10 } });
     }
@@ -670,15 +672,15 @@ test('v0.9.0-m5.9：切窗基线生命周期——fallback 中间态不洗基线
     });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 99, data: { turn: 1 } }); // host 200K 建基线
     // fallback 中间态（模拟解析失败：清缓存 → 走内置表/兜底，不洗基线）
-    ctx._wj._windowCache.delete('deepseek/deepseek-chat');
+    ctx._wj._windowCache.delete(wkey);
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 100, time: 100, data: { turn: 2 } });
     assert.equal(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), false, 'fallback turn 不预警、不洗基线');
     // 恢复 host 100K：与最后已知 host 基线 200K 比较 → 仍预警（R8-P2-1 漏报缺口闭合）
-    ctx._wj._windowCache.set('deepseek/deepseek-chat', { w: 100_000, at: Date.now() });
+    ctx._wj._windowCache.set(wkey, { w: 100_000, at: Date.now() });
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 101, time: 101, data: { turn: 3 } });
     assert.ok(ctx._wj.logs.some((l) => l.msg.includes('切窗预警')), '恢复 host 后真实收缩仍预警（基线未被 fallback 洗掉）');
     // fallback→fallback 恒不预警
-    ctx._wj._windowCache.delete('deepseek/deepseek-chat');
+    ctx._wj._windowCache.delete(wkey);
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 102, time: 102, data: { turn: 4 } });
     assert.equal(ctx._wj.logs.filter((l) => l.msg.includes('切窗预警')).length, 1, 'fallback turn 不产生新预警（总计仍 1 条）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -2906,7 +2908,8 @@ test('M4 战役二：窗口缓存 30 分钟 TTL——宿主配置突变可被嗅
     emitUsage();
     await new Promise((r) => setImmediate(r));
     assert.equal(resolveCalls, 2, 'TTL 过期后应重新解析（嗅探配置突变）');
-    assert.equal(ctx._wj._windowCache.get('nvmine/glm').w, 1000000, '刷新后窗口更新');
+    // 复审 R12（片A P3）：key 改 JSON 编码（消 '/' 碰撞，与 tokenizer 同型修复）
+    assert.equal(ctx._wj._windowCache.get(JSON.stringify(['nvmine', 'glm'])).w, 1000000, '刷新后窗口更新');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

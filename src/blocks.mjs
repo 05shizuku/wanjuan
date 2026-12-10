@@ -13,9 +13,12 @@ export class BlockError extends Error {
 }
 
 export class BlocksManager {
-  constructor({ store, rawMaxBytes = 16 * 1024 * 1024 } = {}) {
+  constructor({ store, rawMaxBytes = 16 * 1024 * 1024, onWarn } = {}) {
     this.store = store;
     this.dir = store.dir;
+    // 复审 R12（片C P3）：坏行 warn 接入 onWarn 透传族（硬编码 console.warn 使生产
+    // 日志环看不到 tolerant 坏行；index 装配处透传）
+    this.onWarn = onWarn ?? ((msg) => console.warn(`[wanjuan/blocks] ${msg}`));
     // v0.9.0-m5.14（R13-P3-8 收口）：raw 尺寸上限——meta 有 4MiB 断言而 raw 此前无上限，
     // 手动 wj_compress 理论上可折出巨型 raw（readRaw 全量读内存尖峰）。写前检查，
     // 超限 loud 拒绝并指引分批（消息不可拆，块可拆）。
@@ -121,7 +124,7 @@ export class BlocksManager {
       }
     }
     this.lastReadBadLines = bad;
-    if (bad > 0) console.warn(`[wanjuan/blocks] 块 ${blockId} 的原文有 ${bad} 行损坏（tolerant 读取，已跳过）`);
+    if (bad > 0) this.onWarn(`块 ${blockId} 的原文有 ${bad} 行损坏（tolerant 读取，已跳过）`);
     return out;
   }
 

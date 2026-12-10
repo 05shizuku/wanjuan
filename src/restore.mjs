@@ -33,7 +33,9 @@ export class Restorer {
     }
 
     // 父块递归展开
-    if (block.children && block.children.length > 0) {
+    // 复审 R12（片C P3）：children 非数组脏值守卫（手编/损坏账本——字符串 'b2' 长度为 2
+    // 曾通过 truthy+length 守卫后 .filter 抛裸 TypeError；search 对 meta 同款已清洗）
+    if (Array.isArray(block.children) && block.children.length > 0) {
       // v0.7.6 P2(C1)：子块已全部展开过时返回幂等提示，而非递归抛 BLOCK_NOT_FOUND。
       // 复审 R11（片D P3）：全 gone 改返回 null——递归内调用方 skip（字符串提示与
       // file 模式真路径混流曾污染路径数组），顶层由 dsh 工具转提示文案
@@ -68,9 +70,11 @@ export class Restorer {
       return allMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     }
 
-    const rawMsgs = this.blocks.readRaw(blockId, block.rawRef || undefined);
-
+    // 复审 R12（片C P3）：readRaw 移入 context 分支——file 模式语义只需路径存在性
+    //（下方自带越界+existsSync 检查），曾被 readRaw 的严格内容解析阻断（坏行抛
+    // RAW_CORRUPT_LINE 拿不到路径，行为不一致且多 16MiB 解析开销）
     if (mode === 'context') {
+      const rawMsgs = this.blocks.readRaw(blockId, block.rawRef || undefined);
       // v0.10.1（第 15 轮设计裁决，用户决策「改为不消费」）：档案调阅是只读操作——
       // 不再 recordUnfold。旧语义下调阅一次即消费掉整个块：unfold 删块记录 → 指纹探针
       // 10 分钟内把「不在表面」的消息全部驱逐 → raw 沦为孤儿被 reconcile 归档——此后
@@ -143,6 +147,9 @@ export class Restorer {
       if (b.promotedInto) continue;
       let meta;
       try { meta = this.blocks.readBlockMeta(b.id); } catch { metaErrors.push(b.id); continue; }
+      // 复审 R12（片C P3）：meta 字面 null/undefined 防御（readBlockMeta 纯 parse 无校验，
+      // 与 index.mjs models.json null 防御同族）——null.meta 曾崩整个 wj_search
+      if (!meta || typeof meta !== 'object') { metaErrors.push(b.id); continue; }
       // 复审 R11（片D P3-2）：meta 字段类型防御——meta 文件损坏但解析合法（summary 为
       // 数字/topics 为字符串）时 .toLowerCase 抛 TypeError 崩整个 wj_search
       const summaryStr = typeof meta.summary === 'string' ? meta.summary : '';

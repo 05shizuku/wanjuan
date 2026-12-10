@@ -1015,7 +1015,9 @@ export function apply(ctx, config = {}) {
   const warmupModelWindow = (wj, provider, model) => {
     if (!provider) return;
     if (_windowCache.size >= 50) _windowCache.clear(); // P2：上限防无限增长（用户模型数有限，清空代价一次重解析）
-    const key = `${provider}/${model ?? ''}`;
+    // 复审 R12（片A P3）：JSON 编码 key——与 tokenizer.mjs _tokenizerKey 同型修复
+    //（裸拼接 '/' 碰撞：('openrouter','anthropic/claude') 与 ('openrouter/anthropic','claude') 同 key 互取窗口）
+    const key = JSON.stringify([provider, model ?? '']);
     const cached = _windowCache.get(key);
     if (cached && Date.now() - cached.at < WINDOW_TTL) return; // 新鲜缓存或 in-flight 占位
     const staleW = cached && Number.isFinite(cached.w) ? cached.w : NaN; // 刷新期间沿用旧值，水位不抖动
@@ -1500,7 +1502,10 @@ export function apply(ctx, config = {}) {
                 if (!t.includes('user') && !t.includes('assistant') && !t.includes('tool')) continue;
                 const msg = (t.includes('assistant') || t.includes('tool')) ? sev?.data?.message : sev?.data;
                 if (!msg?.id || wj.ledger.messages.has(msg.id)) continue;
-                recordOne(wj, msg, sev?.time ?? Date.now(), sq);
+                // 复审 R12（片A P3）：回溯接入 tokenizer 透传链——assistant 节点 source 可直供
+                const bsrc = t.includes('assistant') ? (msg?.source ?? {}) : {};
+                recordOne(wj, msg, sev?.time ?? Date.now(), sq, null, null,
+                  bsrc.provider ? { provider: bsrc.provider, model: bsrc.model ?? '' } : null);
                 backfilled += 1;
               }
               if (backfilled > 0) plugin.pushLog('warn', `v0.7 启动回溯：从宿主表面回填 ${backfilled} 条挂载前消息（账本现在覆盖全会话）`);
@@ -1645,7 +1650,7 @@ export function apply(ctx, config = {}) {
         const est = wj.estimator.estimate({ messages: byTime }, { provider, model });
         try { wj.estimator.clearDegraded(); } catch {} // R15-P2-4：水位路径的 estimate 标记不消费不落档，就地清掉（下次调用按现状重生成，清了不丢信息）
         // M3.6：窗口三级取值——宿主注册表（动态预热缓存）→ models.json → 128K 兜底
-        const wEntry = _windowCache.get(`${provider}/${model ?? ''}`);
+        const wEntry = _windowCache.get(JSON.stringify([provider, model ?? ''])); // R12：JSON key 同型修复
         const hostWindow = wEntry && Number.isFinite(wEntry.w) ? wEntry.w : undefined;
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
