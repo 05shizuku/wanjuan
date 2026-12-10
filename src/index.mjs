@@ -32,7 +32,10 @@ export { Philosophy, PHILOSOPHY_KEEP_DROP } from './philosophy.mjs';
 // （unknown-model 走 128K 保守预算）+ loud warn
 export const DEFAULT_MODELS = (() => {
   try {
-    return JSON.parse(readFileSync(fileURLToPath(new URL('./models.json', import.meta.url)), 'utf8'));
+    const parsed = JSON.parse(readFileSync(fileURLToPath(new URL('./models.json', import.meta.url)), 'utf8'));
+    // 复审 R11（片C ⑨）：字面 null/标量/数组可 parse 成功绕过降级 catch——
+    // 非对象表会让 estimate.mjs:31 this.models[provider] TypeError 全崩
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
   } catch (e) {
     console.warn(`[wanjuan] models.json 不可读（${e?.message ?? e}），按空模型表降级`);
     return {};

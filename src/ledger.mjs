@@ -193,7 +193,9 @@ export class Ledger {
     // v0.6.15 P0-5：已存在（含已折叠/已驱逐）一律不再落事件——宿主重投递不污染日志
     if (existing) return existing.ev;
     // v0.9.0-m5.6 复审 R-P3-9：非数值/负 tok 钳 0——NaN、字符串不再入账（月报「共 NaN tok」残面）
-    const ev = { k: 'msg', id, at, bytes, tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen };
+    // 复审 R11（片A2 P3）：at 同款钳制——字符串/NaN at 直通会让 getActiveMessages 排序
+    // (at??0) 相减得 NaN 时间序退化（v0.6.34 同类风险）
+    const ev = { k: 'msg', id, at: Number.isFinite(at) ? at : 0, bytes, tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen };
     if (content !== undefined) ev.content = content;
     if (seq !== undefined) ev.seq = seq;  // M3.5：宿主会话日志序号，用于 compactRegion 区间映射
     // v0.10.2 复审 P2-2：_apply 消费 append 返回值——消毒路径下是可序列化副本（内存/盘一致）
@@ -330,6 +332,10 @@ export class Ledger {
     if (!children.every((c) => typeof c === 'string' && c)) {
       throw new InvariantError('归属唯一', `promote ${parent} 的 children 含非法元素（须为非空字符串）`);
     }
+    // 复审 R11（片A2 P3）：children 块存在校验——悬空引用静默落盘（_apply 跳过无 degrade）
+    for (const cId of children) {
+      if (!this.blocks.has(cId)) throw new InvariantError('归属唯一', `promote ${parent} 的子块 ${cId} 不存在（须先折叠）`);
+    }
     // 时间锚：所有 children 的 atRange 并集
     let atMin = Infinity, atMax = -Infinity;
     for (const cId of children) {
@@ -409,12 +415,17 @@ export class Ledger {
     const before = this._lastReplayEventCount + this._appendsSinceCompact;
     const events = this._compactionEvents();
     this.store.compact(events);
-    this.messages.clear();
-    this.blocks.clear();
-    this.degraded.length = 0;
-    this._replay();
-    this._appendsSinceCompact = 0;
-    this.pendingCompress = null; // v0.9.0-m5.6（复审 B-P1-4）：压缩重放后 pending 一律复位
+    try {
+      this.messages.clear();
+      this.blocks.clear();
+      this.degraded.length = 0;
+      this._replay();
+    } finally {
+      // 复审 R11（片A2 P3）：_replay 抛错（store IO 异常）时复位不可达会卡死
+      // pendingCompress 与自压缩计数——finally 必达
+      this._appendsSinceCompact = 0;
+      this.pendingCompress = null; // v0.9.0-m5.6（复审 B-P1-4）：压缩重放后 pending 一律复位
+    }
     return { before, after: events.length };
   }
 

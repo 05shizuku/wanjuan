@@ -263,9 +263,22 @@ export class Store {
     try {
       body = events.map((ev) => JSON.stringify(ev) + '\n').join('');
     } catch {
+      // R11（片A1 P2）：_sanitize 自身可抛（双抛 Proxy 的 ownKeys/getPrototypeOf trap，
+      // 即 121 行注释明示的威胁模型）——骨架级兜底对齐 append（k/id 走 _safeStr），
+      // 异常不再冒泡出 compact
       body = events.map((ev) => {
         try { return JSON.stringify(ev) + '\n'; }
-        catch { return JSON.stringify(this._sanitize(ev)) + '\n'; }
+        catch {
+          try { return JSON.stringify(this._sanitize(ev)) + '\n'; }
+          catch {
+            return JSON.stringify({
+              k: _safeStr(() => ev?.k),
+              id: _safeStr(() => ev?.id),
+              degraded: 'unserializable-event',
+              note: 'compact-sanitize-failed',
+            }) + '\n';
+          }
+        }
       }).join('');
     }
     // v0.7.6 P0-1(C2)：原子重写——裸 writeFileSync 先截断后写，崩溃撕裂即账本损坏，

@@ -15,8 +15,12 @@ function listSessionDirs(base) {
   const out = [];
   const sessionsDir = join(base, 'sessions');
   if (existsSync(sessionsDir)) {
-    for (const sid of readdirSync(sessionsDir)) {
-      const p = join(sessionsDir, sid);
+    // 复审 R11（片D P3-3）：withFileTypes 过滤杂散文件（daily-snapshot/full-audit 同族已修）
+    let entries = [];
+    try { entries = readdirSync(sessionsDir, { withFileTypes: true }); } catch { entries = []; }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const p = join(sessionsDir, e.name);
       if (existsSync(p)) out.push(p);
     }
   }

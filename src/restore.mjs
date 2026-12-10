@@ -41,7 +41,12 @@ export class Restorer {
       const allMsgs = [];
       for (const childId of block.children) {
         if (!this.ledger.getBlock(childId)) continue; // 已展开的子块跳过
-        allMsgs.push(...this.decompress(childId, mode));
+        const r = this.decompress(childId, mode);
+        // 复审 R11（片D P1-1）：context 模式同款字符串守卫（file 模式 C-P1-4 已修，此处
+        // 漏修）——子块为父块且其 children 全部已 unfold 时 decompress 返回幂等提示
+        // 字符串，spread 拆成单字符混入消息流直达模型
+        if (typeof r === 'string') continue;
+        allMsgs.push(...r);
       }
       // v0.6.25：聚合后按 seq 升序——子块各自有序不代表拼接有序
       return allMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
@@ -103,8 +108,12 @@ export class Restorer {
       if (b.promotedInto) continue;
       let meta;
       try { meta = this.blocks.readBlockMeta(b.id); } catch { metaErrors.push(b.id); continue; }
-      const inSummary = (meta.summary || '').toLowerCase().includes(q);
-      const inTopics = (meta.topics || []).some((t) => t.toLowerCase().includes(q));
+      // 复审 R11（片D P3-2）：meta 字段类型防御——meta 文件损坏但解析合法（summary 为
+      // 数字/topics 为字符串）时 .toLowerCase 抛 TypeError 崩整个 wj_search
+      const summaryStr = typeof meta.summary === 'string' ? meta.summary : '';
+      const inSummary = summaryStr.toLowerCase().includes(q);
+      const topicsArr = Array.isArray(meta.topics) ? meta.topics : [];
+      const inTopics = topicsArr.some((t) => typeof t === 'string' && t.toLowerCase().includes(q));
       if (inSummary || inTopics) {
         matches.push({
           id: b.id, tier: b.tier, summary: meta.summary,

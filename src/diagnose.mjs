@@ -19,8 +19,10 @@ const ENV_MISS = new Set(['restart', 'abort']); // v0.9.0-m5.7：环境类（进
 // 形态归因垫底（host-bootstrap/provider-miss）。context 缺省时行为与 v0.9.0-m5.6 逐位一致。
 export function classifyMiss({ usage, est, divergeAt = null, baseline = 0, context = {} } = {}) {
   if (!usage) return 'unattributed';
-  if (typeof usage.input_tokens !== 'number') return 'unattributed';
-  if (typeof usage.cached !== 'number') return 'unattributed';
+  // 复审 R11（片D P3-1）：typeof NaN === 'number' 漏 NaN——非有限值同归 unattributed
+  //（record 落盘侧已钳 0，此处保证归因链一致）
+  if (!Number.isFinite(usage.input_tokens)) return 'unattributed';
+  if (!Number.isFinite(usage.cached)) return 'unattributed';
   const missTok = Math.max(0, usage.input_tokens - usage.cached);
   if (missTok === 0) return 'new';
   // —— 确定性信号 ——

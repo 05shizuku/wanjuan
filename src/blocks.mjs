@@ -40,11 +40,18 @@ export class BlocksManager {
     }
 
     const fd = openSync(tmp, 'w');
+    let writeFailed = false;
     try {
       writeFileSync(fd, lines, 'utf8');
       fsyncSync(fd);
+    } catch (e) {
+      writeFailed = true;
+      throw e;
     } finally {
       closeSync(fd);
+      // 复审 R11（片C ④）：写失败即时清理唯一名 tmp（对齐 estimate 范式；close 后再删，
+      // Windows 下打开中的句柄不可删）
+      if (writeFailed) { try { unlinkSync(tmp); } catch {} }
     }
     renameSync(tmp, path);
   }

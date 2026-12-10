@@ -49,7 +49,10 @@ export class Estimator {
     const okWin = Number.isFinite(info.window) && info.window > 0;
     const okOut = Number.isFinite(info.output) && info.output > 0;
     const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior > 0);
-    if (!okWin || !okOut || !okPrior) {
+    // 复审 R11（片C2 ③）：关系式 output<window——手编 output≥window 时 fits 预算恒负
+    // → 恒 false 水位失效；output 兜底回 8192
+    const okRel = !okWin || !okOut ? true : info.output < info.window;
+    if (!okWin || !okOut || !okPrior || !okRel) {
       // 复审 R10（片A P3-4）：warn 按 key 节流——estimate 双查 + fits 复调每轮最多
       // 4 次同 warn 刷屏；degrade 本身有去重，warn 只首次发声
       this._badModelWarned = this._badModelWarned ?? new Set();
@@ -61,7 +64,7 @@ export class Estimator {
       this._degrade('bad-model-entry');
       return {
         window: okWin ? info.window : UNKNOWN_WINDOW,
-        output: okOut ? info.output : UNKNOWN_OUTPUT,
+        output: (okOut && okRel) ? info.output : UNKNOWN_OUTPUT,
         khatPrior: okPrior ? info.khatPrior : 1.0,
       };
     }
@@ -112,6 +115,9 @@ export class Estimator {
         }
       }
     } catch (e) {
+      // 复审 R11（片C ③）：首次启动无 calib.json 是正常态（ENOENT 静默跳过），
+      // 半截/损坏仍 loud（与 report.mjs C-P2-3 区分口径对齐）
+      if (e && e.code === 'ENOENT') return;
       this._degrade('calib-unreadable');
       this._warn(`k̂ 校准文件不可读（先验兜底）: ${e?.message ?? e}`); // v0.9.0-m5.6：静默吞改为 loud
     }
@@ -125,12 +131,13 @@ export class Estimator {
 
   observeUsage({ provider, model, usageInputTokens, estRaw, baseline = 0 }) {
     if (!(estRaw > 0)) {
-      this._warn(`khat 更新被拒: estRaw=${estRaw}`);
+      // 复审 R11（片C2 ②）：warn 按种类节流（数值拒绝的 key 无限，逐条会刷屏）
+      if (!this._estRawRejWarned) { this._estRawRejWarned = true; this._warn(`khat 更新被拒: estRaw=${estRaw}`); }
       this._degrade('bad-est-raw');
       return false;
     }
     if (!(usageInputTokens > 0)) {
-      this._warn(`khat 更新被拒: usage=${usageInputTokens}`);
+      if (!this._usageRejWarned) { this._usageRejWarned = true; this._warn(`khat 更新被拒: usage=${usageInputTokens}`); }
       this._degrade('bad-usage');
       return false;
     }
@@ -221,7 +228,12 @@ export class Estimator {
       } else if (CLS_KEYS.includes(cls)) {
         counts[cls] += tok;
       } else {
-        this._warn(`未知消息分类: ${cls}，按 text 计`);
+        // 复审 R11（片C2 ②）：warn 节流对齐 unknown-model/bad-model 范式（cls 有限集合）
+        this._unknownClsWarned = this._unknownClsWarned ?? new Set();
+        if (!this._unknownClsWarned.has(String(cls))) {
+          this._unknownClsWarned.add(String(cls));
+          this._warn(`未知消息分类: ${cls}，按 text 计`);
+        }
         this._degrade('unknown-cls');
         counts.text += tok;
       }

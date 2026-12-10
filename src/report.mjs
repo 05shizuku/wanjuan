@@ -10,7 +10,8 @@ export function buildReport({ dir, rootDir, ledger, diagnoser }) {
   const active = ledger ? ledger.getActiveMessages() : [];
   const blocks = ledger ? ledger.listBlocks() : [];
   const leaves = ledger ? ledger.getLeafBlocks() : [];
-  const activeTok = active.reduce((s, m) => s + (m.tok ?? 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：unfold 后 stub 无 tok，防「共 NaN tok」
+  // 复审 R11（片D P3-4）：与块级 isFinite 硬化同款升级——活跃消息 tok=NaN 不再「共 NaN tok」
+  const activeTok = active.reduce((s, m) => s + (Number.isFinite(m.tok) ? m.tok : 0), 0);
   // v0.10.2 复审：块级 srcTok/sumTok 缺失（旧卷/手写账本 fold 事件无该轴）防 NaN——
   // 与 ledger.assertInvariants 同款防御，杜绝「叶子块 srcTok=NaN tok」月报残面；
   // 复审 R2 硬化：Number.isFinite 连 NaN/字符串一并拦截（?? 0 只防 undefined/null）

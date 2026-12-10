@@ -24,7 +24,10 @@ function _stringifyToolArguments(value) {
   }
 }
 
-function extractText(blocks) {
+function extractText(blocks, depth = 0) {
+  // 复审 R11（片C ⑦）：循环引用 content 会让递归栈溢出（RangeError 带崩事件链）——
+  // 深度封顶 8（与 _stringifyToolArguments 的 try/catch 同防御族，标准统一）
+  if (depth > 8) return '';
   let out = '';
   for (const b of blocks) {
     if (!b || typeof b !== 'object') continue;
@@ -36,18 +39,19 @@ function extractText(blocks) {
     // 否则只要存在 thinking，就会漏掉同块的 tool-call arguments/content。
     if (b.type === 'tool-call') out += (typeof b.name === 'string' ? b.name : '') + _stringifyToolArguments(b.arguments); // 非 JSON 参数降级为安全字符串，不能让宿主事件链崩溃
     if (typeof b.content === 'string') out += b.content; // v0.7.6 P2(C1)：string 型 content——巨大工具载荷按 1 tok 入账的漏洞
-    else if (Array.isArray(b.content)) out += extractText(b.content);
+    else if (Array.isArray(b.content)) out += extractText(b.content, depth + 1);
   }
   return out;
 }
 
 // v0.7.7 E1-P2-2：image 块计数（递归含嵌套 content）——纯图消息原按 1 tok 计
-function countImages(blocks) {
+function countImages(blocks, depth = 0) {
+  if (depth > 8) return 0; // 复审 R11（片C ⑦）：同 extractText 环检测
   let n = 0;
   for (const b of blocks) {
     if (!b || typeof b !== 'object') continue;
     if (b.type === 'image') n++;
-    else if (Array.isArray(b.content)) n += countImages(b.content);
+    else if (Array.isArray(b.content)) n += countImages(b.content, depth + 1);
   }
   return n;
 }

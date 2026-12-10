@@ -49,21 +49,40 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
 
   // v0.7.7 P1-1(D)：按已知形态显式分支，绝不猜加法——OpenAI 的 prompt_tokens 是总数
   // （cached 是子集，相加即双计），Anthropic 的 input_tokens 不含 cache_read。
+  // 复审 R11（片B2 P2）：全分支数值归一加固（与 recordOne tok 的 R2-P3-5/R15-P3-1 同型）
+  // ——字符串 inputTokens 经 + 拼接使水位分子虚高约 10 倍，且 _lastRealInput 存字符串后
+  // Number.isFinite 判 false，v0.6.31 真实水位止血被静默关闭；null 形态（N-3「宁可少一条」
+  // 原则漏网）产无 degraded 标的 0-input 记录。非数值一律丢弃遥测并标记。
+  const num = (v) => {
+    if (v === undefined || v === null || v === '') return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  };
   if (usage.inputTokens !== undefined) {
     // 宿主契约：inputTokens = miss，cacheReadTokens = cached
-    const cached = usage.cacheReadTokens ?? 0;
-    return { input: usage.inputTokens + cached, cached };
+    const it = num(usage.inputTokens);
+    if (!Number.isFinite(it)) return { input: 0, cached: 0, degraded: 'usage-input-non-numeric' };
+    const cached = num(usage.cacheReadTokens ?? 0);
+    return { input: it + (Number.isFinite(cached) ? cached : 0), cached: Number.isFinite(cached) ? cached : 0 };
   }
   if (usage.prompt_tokens !== undefined) {
     // OpenAI 总数口径
-    const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? usage.cached ?? 0;
-    return { input: usage.prompt_tokens, cached };
+    const pt = num(usage.prompt_tokens);
+    if (!Number.isFinite(pt)) return { input: 0, cached: 0, degraded: 'usage-input-non-numeric' };
+    const cached = num(usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? usage.cached ?? 0);
+    return { input: pt, cached: Number.isFinite(cached) ? cached : 0 };
   }
   if (usage.input_tokens !== undefined) {
     // Anthropic/中继：input_tokens 不含 cache_read；cache_creation 是本次真实写入
     // 上下文的量，必须计入（漏计 → 水位系统性低估 → 折叠过晚）
-    const cached = usage.cache_read_input_tokens ?? usage.cacheReadTokens ?? usage.cached_tokens ?? usage.cached ?? 0;
-    return { input: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + cached, cached };
+    const it = num(usage.input_tokens);
+    if (!Number.isFinite(it)) return { input: 0, cached: 0, degraded: 'usage-input-non-numeric' };
+    const cc = num(usage.cache_creation_input_tokens ?? 0);
+    const cached = num(usage.cache_read_input_tokens ?? usage.cacheReadTokens ?? usage.cached_tokens ?? usage.cached ?? 0);
+    return {
+      input: it + (Number.isFinite(cc) ? cc : 0) + (Number.isFinite(cached) ? cached : 0),
+      cached: Number.isFinite(cached) ? cached : 0,
+    };
   }
   if (usage.input !== undefined) {
     // v0.7.9 N-3：语义不明（miss 还是总数未知）——按「绝不猜加法」原则丢弃遥测并标记，
@@ -581,15 +600,20 @@ function buildTools(plugin) {
         // 宿主表面被折的那段模型看到的仍是摘要；防止把档案调阅当当前记忆。
         if (Array.isArray(res)) {
           // R15-P1-1：预算闸门——按 token 预算截断（头部优先，原文按 seq 升序），
-          // 截断必须显式披露并指路 file 模式；绝无静默丢内容
+          // 截断必须显式披露并指路 file 模式；绝无静默丢内容。
+          // 复审 R11（片B1 P3）：首条超预算同样 break（旧写法 shown.length>0 豁免首条
+          // ——单条 >24K 消息仍全量注入反向压垮正被抢救的上下文）；空结果 loud 指路 file
           let shown = [];
           let usedTok = 0;
           for (const m of res) {
             if (shown.length >= WJ_DECOMPRESS_MAX_MSGS) break;
             const t = estimateTok(m?.content);
-            if (shown.length > 0 && usedTok + t > WJ_DECOMPRESS_TOK_BUDGET) break;
+            if (usedTok + t > WJ_DECOMPRESS_TOK_BUDGET) break;
             shown.push(m);
             usedTok += t;
+          }
+          if (shown.length === 0 && res.length > 0) {
+            return `⚠️ 预算截断：本块首条消息即超预算（约 ${estimateTok(res[0]?.content)} tok > ${WJ_DECOMPRESS_TOK_BUDGET}），无法注入——请用 wj_decompress(mode:"file") 取文件路径后按需读取。`;
           }
           const skipped = res.length - shown.length;
           return {
@@ -855,23 +879,8 @@ export function apply(ctx, config = {}) {
     } catch {}
     plugin._lastUsageRecord?.set(sessionId, { provider, model, t: Date.now() }); // v0.7.7 P1-8(D)：内存缓存
     // v0.7.9 P1-2：会话校准状态节流落盘（60s）——baseline/lastRealInput 重启回灌
-    try {
-      const nowTs = Date.now();
-      if (sessionId && !plugin.readOnly && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
-        const sdir = plugin.getOrCreate(sessionId)?.sid;
-        if (sdir) {
-          const ct = join(sdir, 'calib.json.tmp');
-          writeFileSync(ct, JSON.stringify({
-            baseline: plugin._sessionBaseline?.get(sessionId) ?? null,
-            lastRealInput: plugin._lastRealInput?.get(sessionId) ?? null,
-          }), 'utf8');
-          renameSync(ct, join(sdir, 'calib.json'));
-          // 复审 R10（片B P3）：节流戳移到写盘成功后——renameSync 失败被吞时 60s 内
-          // 即可重试（R15-P2-1：仍写真实实例状态，不再先于写盘）
-          plugin._calibSavedAt.set(sessionId, nowTs);
-        }
-      }
-    } catch {}
+    // 复审 R11（片B2 P3-3）：落盘块移至本函数尾部（_lastRealInput 更新之后）——
+    // 原位置持久化值恒滞后一条，60s 节流窗内重启则恢复值更旧
     // v0.9.0-m5.7 归因扩展：组装 classifyMiss 时序上下文。prev 取内存缓存，
     // 进程内首次（undefined）读盘一次（lastRecord 尾读）并缓存——不放请求热路径。
     let prevRec = plugin._lastDiagRecord?.get(sessionId);
@@ -924,6 +933,25 @@ export function apply(ctx, config = {}) {
       // 构造函数恒初始化，兜底分支创建的临时 Map会让 set 落空且无任何信号
       plugin._lastRealInput.set(sessionId, { input: u.input, t: Date.now() });
     }
+    // v0.7.9 P1-2：会话校准状态节流落盘（60s）——baseline/lastRealInput 重启回灌
+    // （复审 R11：移到 _lastRealInput 更新之后，持久化值不再滞后一条）
+    try {
+      const nowTs = Date.now();
+      if (sessionId && !plugin.readOnly && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
+        const sdir = plugin.getOrCreate(sessionId)?.sid;
+        if (sdir) {
+          const ct = join(sdir, 'calib.json.tmp');
+          writeFileSync(ct, JSON.stringify({
+            baseline: plugin._sessionBaseline?.get(sessionId) ?? null,
+            lastRealInput: plugin._lastRealInput?.get(sessionId) ?? null,
+          }), 'utf8');
+          renameSync(ct, join(sdir, 'calib.json'));
+          // 复审 R10（片B P3）：节流戳移到写盘成功后——renameSync 失败被吞时 60s 内
+          // 即可重试（R15-P2-1：仍写真实实例状态，不再先于写盘）
+          plugin._calibSavedAt.set(sessionId, nowTs);
+        }
+      }
+    } catch {}
   };
 
   // ===== M3.6：动态窗口感知（跟随实际服务模型自适应）=====
@@ -1094,21 +1122,18 @@ export function apply(ctx, config = {}) {
   // 复审 R10（片B P2）：桥接错误统一分类——终态（skip/failed）与挂起（pending）单点化，
   // 主 catch 与解锁重试 catch 共用，重试撞终态不再被无条件 pending 绕过 30min 冷却
   const classifyBridgeError = (sid, blockId, msg) => {
-    if (msg.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
-    // 复审 R10（片B P3）：'too long' 子串过宽（"took too long" 类非超窗口错误会被误判
-    // skip 终态致块永久失桥）——要求同时含 token/context 字样才按超窗口分类；
-    // 复审 R11（片B P2）：收紧漏了真实 provider 超窗文案（z.ai "Prompt too long"、
-    // Bedrock "input is too long for requested model"、OpenAI "exceeds the context
-    // window"）——按 pi-ai overflow 措辞表扩充，小写化匹配；这些块此前退化为 failed
-    // 30min 冷却循环每轮白烧摘要 LLM
+    // 复审 R11（片B1 P2）：全类关键词统一小写化匹配——宿主/中继错误措辞大小写漂移
+    // 真实存在（"Prompt too long" 即证），句首大写变体（'No open turn' 等）曾误落
+    // failed 30min 冷却，桥接活性退化
     const low = msg.toLowerCase();
+    if (low.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
     if (low.includes('context length') || low.includes('maximum context')
       || low.includes('prompt too long') || low.includes('exceeds the context window')
       || low.includes('input is too long')
       || (low.includes('too long') && (low.includes('token') || low.includes('context')))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
-    if (msg.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
-    if (msg.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
-    if (msg.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }
+    if (low.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
+    if (low.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
+    if (low.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }
     markBridge(sid, blockId, 'failed', msg);
   };
   const tryHostCompaction = (session, startSeq, endSeq, blockId, sid) => {
@@ -1150,7 +1175,9 @@ export function apply(ctx, config = {}) {
           for (let i = 0; i < nodes.length; i++) {
             const ev = session.eventAt?.(nodes[i]);
             const t = String(ev?.type ?? '');
-            const mid = (t.includes('assistant') || t.includes('tool')) ? ev?.data?.message?.id : ev?.data?.id;
+            // 复审 R11（片B1 P3-3）：tool/result 事件无 message 包装时锚静默丢失→hi 偏小
+            //→压缩区间短于折叠区间（表面残留）——回退 data.id 兜底
+            const mid = (t.includes('assistant') || t.includes('tool')) ? (ev?.data?.message?.id ?? ev?.data?.id) : ev?.data?.id;
             if (mid && !posOf.has(mid)) posOf.set(mid, { seq: nodes[i], pos: i });
           }
           const hit = ids.map((id) => posOf.get(id)).filter(Boolean);
@@ -1250,24 +1277,31 @@ export function apply(ctx, config = {}) {
       if (bridgeTimer.unref) bridgeTimer.unref();
       timeoutP.catch(() => {}); // 迟到的拒绝不得成为 unhandledRejection
       let usedEnd = effEnd; // v0.8.1：成功日志报告真实使用的终点（边界回退/重解析后与 endSeq 不同）
+      // 复审 R11（片B1 P3-2）：回退后的区间提升到外层作用域——解锁重试复用回退后区间
+      //（原裸 effStart/effEnd 在「回退中恰遇锁冲突」复合场景下重试原区间必再失败）
+      let liveStart = effStart;
+      let liveEnd = effEnd;
       const workP = Promise.resolve()
         .then(async () => {
-          let start = effStart;
-          let end = effEnd;
+          let start = liveStart;
+          let end = liveEnd;
           for (let attempt = 0; ; attempt++) {
             try {
               const res = await svc.compactRegion(start, end, agent, ac.signal);
               if (attempt > 0) plugin.pushLog('log', `M3.5：边界回退 ${effStart}→${start}/${effEnd}→${end} 后重试成功`);
               usedEnd = end;
+              liveStart = start;
+              liveEnd = end;
               return res;
             } catch (err) {
               const msg = String(err?.message ?? err);
-              if (!msg.includes('not a balanced boundary') || attempt >= 3) throw err;
-              if (msg.includes('start seq')) {
+              const low = msg.toLowerCase(); // 复审 R11（片B1 P2）：边界回退判定同步小写化（宿主措辞大小写漂移）
+              if (!low.includes('not a balanced boundary') || attempt >= 3) throw err;
+              if (low.includes('start seq')) {
                 const prev = walkToUserStart(session, start);
                 if (prev === null || prev >= start) throw err;
                 start = prev;
-              } else if (msg.includes('end seq')) {
+              } else if (low.includes('end seq')) {
                 const prevEnd = walkToBalancedEnd(session, end);
                 if (prevEnd === null || prevEnd >= end || prevEnd <= start) throw err;
                 plugin.pushLog('log', `M3.5：end 边界不平衡（${msg.slice(0, 90)}），回退 ${end}→${prevEnd} 重试`);
@@ -1292,18 +1326,20 @@ export function apply(ctx, config = {}) {
         .catch(async (err) => {
           clearTimeout(bridgeTimer);
           let msg = String(err?.message ?? err);
+          const low = msg.toLowerCase(); // 复审 R11（片B1 P2）：锁措辞判定小写化所需的局部小写视图
           // v0.7.6 P0-2(C2)：桥接超时 ≠ 宿主停止——abort 不保证宿主中止，孤儿压缩可能仍在跑。
           // 宽限窗内 busyLockRepair 不得对该会话补 end（补偿 end + 迟到真 end = 双 end = 会话消失）。
           if (msg.includes('桥接超时')) {
             (plugin._bridgeLimbo ??= new Map()).set(sid, Date.now() + timeoutMs + 60000);
           }
           // v0.6.9 风险一：崩溃遗留压缩锁——无其他在途桥接时补写补偿 end 并重试一次
-          if (msg.includes('compaction lock is already active') || msg.includes('already in progress')) {
+          // 复审 R11（片B1 P2）：锁措辞判定同步小写化（与 classifyBridgeError 同源）
+          if (low.includes('compaction lock is already active') || low.includes('already in progress')) {
             // v0.8.4（外部报告②）：宿主两种锁措辞统一路由——崩溃遗留锁（补偿解锁后重试）
             // 或真在途压缩（f5803a07 案：`compaction already in progress` 不匹配旧串，
             // 被标 failed 终态，该块永远失去补桥机会）。修复失败/真在途 → 一律挂起
             // pending（下一轮补桥重试），绝不终态失败。
-            if (msg.includes('lock is already active') && (plugin._bridgeInFlight ?? 0) <= 1) {
+            if (low.includes('lock is already active') && (plugin._bridgeInFlight ?? 0) <= 1) {
               const repaired = await busyLockRepair(session, sid); // v0.7.6：带 sid 判宽限窗
               if (repaired) {
                 // 复审 R6（片2 P2-1）：解锁重试与主路径同受超时保护——catch 入口已清原
@@ -1321,18 +1357,21 @@ export function apply(ctx, config = {}) {
                 try {
                   // v0.9.0-m5.6（复审 A-P1-2，P1）：重试使用锚点重解析后的有效区间——
                   // 宿主表面漂移后原入参区间必失败，白耗一次宿主调用。
-                  const res = await Promise.race([svc.compactRegion(effStart, effEnd, agent, ac.signal), retryTimeout]);
+                  // 复审 R11（片B1 P3-2）：复用边界回退后的 live 区间（原 effStart/effEnd
+                  // 在「回退中恰遇锁冲突」复合场景下重试原区间必再失败→skip 终态）
+                  const res = await Promise.race([svc.compactRegion(liveStart, liveEnd, agent, ac.signal), retryTimeout]);
                   clearTimeout(retryTimer);
                   markBridge(sid, blockId, 'ok');
-                  plugin.pushLog('log', `M3.5：宿主原生压缩完成（遗留锁解锁后重试，seq ${effStart}→${effEnd}）`);
+                  plugin.pushLog('log', `M3.5：宿主原生压缩完成（遗留锁解锁后重试，seq ${liveStart}→${liveEnd}）`);
                   return;
                 } catch (retryErr) {
                   clearTimeout(retryTimer);
                   msg = String(retryErr?.message ?? retryErr);
+                  const lowRetry = msg.toLowerCase();
                   // 复审 R10（片B P2）：解锁重试失败不再无条件挂起 pending——撞终态错误
                   //（超窗口/区间不在表面/摘要不缩）按终态分类落账（不再 3 分钟僵尸循环
                   // 重烧宿主 LLM、绕过 failed 30min 冷却）；再撞锁仍挂起
-                  if (msg.includes('compaction lock is already active') || msg.includes('already in progress')) {
+                  if (lowRetry.includes('compaction lock is already active') || lowRetry.includes('already in progress')) {
                     markBridge(sid, blockId, 'pending', 'deferred: 宿主压缩在途/锁未清，等下一轮补桥重试');
                     plugin.pushLog('log', `M3.5：解锁重试再撞锁（${msg.slice(0, 80)}），挂起重试`);
                     return;
@@ -1712,7 +1751,13 @@ export function apply(ctx, config = {}) {
               }
             }
             if (lowGainBatches > 0 && lowGainBatches === batches.length) {
-              plugin.pushLog('warn', `🚨 强折跳过：${batches.length} 批全部收益不足（共 ${lowGainTok} tok）——可折区间太小，尾部 20 条已占满可用窗口；建议开新会话（宿主原生压缩兜底）`);
+              // 复审 R11（片B2 P3-5）：30 分钟节流——持续 ≥95% 会话每 turn/end 重复刷
+              // 2-3 条告警易占满 30 条内存日志环（与水位背离日志同范式）
+              const lastLowGain = plugin._lastDivergeLog?.get(sessionId + '|lg') ?? 0;
+              if (Date.now() - lastLowGain > 30 * 60 * 1000) {
+                plugin._lastDivergeLog.set(sessionId + '|lg', Date.now());
+                plugin.pushLog('warn', `🚨 强折跳过：${batches.length} 批全部收益不足（共 ${lowGainTok} tok）——可折区间太小，尾部 20 条已占满可用窗口；建议开新会话（宿主原生压缩兜底）`);
+              }
             }
             if (failedBatches.length > 0) plugin.pushLog('error', `自动折叠部分失败（${failedBatches.length}/${batches.length} 批）：批 ${failedBatches.join('、')}；其余批次已正常折叠`);
             if (batches.length > 1) plugin.pushLog('log', `自动折叠汇总：${n} 条消息 → ${batches.length} 块（每批 srcTok ≤ 100K）。`);
