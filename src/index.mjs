@@ -54,8 +54,9 @@ export function createWanjuan({
   if (!dir) throw new Error('createWanjuan: dir 必填');
 
   // 复审 R11（片C ⑥）：Store 支持却未传 onWarn——透传补全（store 落盘失败 warn 不再仅 console）
-  const store = new Store({ dir, segBytes, readOnly, onWarn });
-  const ledger = new Ledger({ store, compactionThreshold });
+  // 复审 R11（片E1a P3）：segBytes/compactionThreshold null 穿透同修（null → undefined 走默认参数）
+  const store = new Store({ dir, segBytes: segBytes ?? undefined, readOnly, onWarn });
+  const ledger = new Ledger({ store, compactionThreshold: compactionThreshold ?? undefined });
   // 复审 R11（片C P2-1）：显式 models:null 穿透两层默认参数（?? 恰好兜住 null）
   const estimator = new Estimator({ models: models ?? DEFAULT_MODELS, onWarn });
   // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
@@ -65,7 +66,9 @@ export function createWanjuan({
   const blocks = new BlocksManager({ store });
   const compressor = new Compressor({ ledger, blocks });
   const restorer = new Restorer({ ledger, blocks });
-  const nudge = new NudgeManager(nudgeOptions);
+  // 复审 R11（片E1a P3）：可空参数 null 穿透族与 models 同修——
+  // nudgeOptions:null 解构崩、segBytes:null 每事件滚新卷、compactionThreshold:null 每构造过度归并
+  const nudge = new NudgeManager(nudgeOptions ?? {});
   
   return { 
     dir, store, ledger, estimator,

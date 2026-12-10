@@ -26,8 +26,14 @@ export function buildReport({ dir, rootDir, ledger, diagnoser }) {
   try {
     // R13-P3-1：锁在数据根（rootDir），非会话目录——非 owner 会话此前恒报「根锁：无」
     const lk = JSON.parse(readFileSync(join(rootDir ?? dir, 'wanjuan.lock'), 'utf8'));
-    const ageMin = Math.round((Date.now() - (lk.at || 0)) / 60000);
-    lines.push(`根锁：pid=${lk.pid}（${ageMin} 分钟前获取，第二实例将只读）`);
+    // 复审 R11（bbf4e520 P3-2）：字段校验——JSON 合法但缺 pid/at 的锁文件不再伪装成
+    // 正常锁状态（pid=undefined/29 万分钟假时间戳），与 lock.mjs:195 pid 校验对称
+    if (!lk || !Number.isFinite(lk.pid) || lk.pid <= 0) {
+      lines.push(`根锁：存在但字段异常（疑似损坏）：${JSON.stringify(lk).slice(0, 80)}`);
+    } else {
+      const ageMin = Number.isFinite(lk.at) ? Math.round((Date.now() - lk.at) / 60000) : null;
+      lines.push(`根锁：pid=${lk.pid}（${ageMin === null ? '获取时间未知' : `${ageMin} 分钟前获取`}，第二实例将只读）`);
+    }
   } catch (e) {
     // v0.9.0-m5.6（复审 C-P2-3）：区分「无锁文件」与「锁文件损坏/半截」——后者报「无实例持锁」误导排查
     lines.push(e?.code === 'ENOENT' ? '根锁：无（无实例持锁）' : `根锁：存在但不可读（疑似半截/损坏）：${e.message}`);

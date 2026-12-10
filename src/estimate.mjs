@@ -25,7 +25,11 @@ export class Estimator {
     if (!this.degraded.includes(kind)) this.degraded.push(kind);
   }
 
-  _warn(msg) { this.onWarn(msg); }
+  _warn(msg) {
+    // 复审 R11（片E1a P3）：与 store.mjs onWarn 契约对称——自定义 onWarn 抛错不再让
+    // estimate()/fits() 抛（水位检查链中断 = fail-open）
+    try { this.onWarn(msg); } catch {}
+  }
 
   _lookupModel(provider, model) {
     const p = this.models[provider];
@@ -46,10 +50,15 @@ export class Estimator {
     // khatPrior 非有限/≤0（手编 models.json/外部污染）时 getKhat 兜底直返未校验先验 →
     // estFinal 非正/NaN → gate NaN 落 'silent'（fail-open）水位永不触发且零 degrade；
     // 各字段独立兜底，保留合法部分
-    const okWin = Number.isFinite(info.window) && info.window > 0;
+    // 复审 R11（片E1a P3）：okWin 加实用下界 1024——病态小 window（0<w≤2）让交叉复检
+    // 兜底 outFinal=1 → fits 预算 ≤0 恒折
+    const okWin = Number.isFinite(info.window) && info.window >= 1024;
     const okOut = Number.isFinite(info.output) && info.output > 0;
-    const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior > 0);
-    // 复审 R11（片C2 ③）：关系式 output<window——手编 output≥window 时 fits 预算恒负
+    // 复审 R11（片E1a P2）：khatPrior 与 calib 侧 [0.5,5.0] 域校验对称——(0,0.5) 让
+    // estFinal 系统性低估 fail-open（冷启动前 5 样本零信号）、>5/天文数字让加权溢出
+    // Infinity 恒折；此前只堵 ≤0/NaN 是同危害族漏网变体
+    const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior >= 0.5 && info.khatPrior <= 5.0);
+    // 复审 R11（片E1a P3）：关系式 output<window——手编 output≥window 时 fits 预算恒负
     // → 恒 false 水位失效；output 兜底回 8192
     const okRel = !okWin || !okOut ? true : info.output < info.window;
     if (!okWin || !okOut || !okPrior || !okRel) {
@@ -215,7 +224,10 @@ export class Estimator {
       const rawTok = m.tok ?? 0;
       if (!Number.isFinite(rawTok)) this._degrade('bad-tok');
       else if (rawTok < 0) this._degrade('negative-tok');
-      const tok = Number.isFinite(rawTok) && rawTok > 0 ? rawTok : 0;
+      // 复审 R11（片E1a P3）：天文数字 tok（isFinite 放行 1e308）累加溢出 estRaw=Infinity
+      // → 恒折；上限钳 1e9（真实消息不会超过）+ degrade 可见化
+      const tok = Number.isFinite(rawTok) && rawTok > 0 ? Math.min(rawTok, 1e9) : 0;
+      if (Number.isFinite(rawTok) && rawTok > 1e9) this._degrade('tok-overflow');
       const cls = m.cls;
       const isHistory = m.history === true;
 

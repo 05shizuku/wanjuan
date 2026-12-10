@@ -159,10 +159,13 @@ export class Diagnoser {
     const byOwner = { host: 0, upstream: 0, wanjuan: 0, environment: 0, unattributed: 0 };
 
     for (const r of rs) {
-      // 复审 R11（片D P2）：字段级 isFinite 守卫——坏字段记录按 0 计，不再 NaN 污染
-      const ri = Number.isFinite(r.input) ? r.input : 0;
-      const rc = Number.isFinite(r.cached) ? r.cached : 0;
-      const rm = Number.isFinite(r.missTok) ? r.missTok : 0;
+      // 复审 R11（片D P2）：字段级 isFinite 守卫——坏字段记录按 0 计，不再 NaN 污染。
+      // 复审 R11（bbf4e520 P3-1）：≥0 双拦对齐全库范式（estimate.mjs:262/dsh.mjs:64/
+      // ledger.mjs:244 均为 isFinite+≥0）——存量磁盘行的负值（旧版本无钳制期落盘/
+      // 绕过 dsh 的直接写入）不再进汇总，hitRate 不再出负百分比
+      const ri = Number.isFinite(r.input) && r.input >= 0 ? r.input : 0;
+      const rc = Number.isFinite(r.cached) && r.cached >= 0 ? r.cached : 0;
+      const rm = Number.isFinite(r.missTok) && r.missTok >= 0 ? r.missTok : 0;
       input += ri; cached += rc;
       const isExpected = EXPECTED_MISS.has(r.missKind);
 
