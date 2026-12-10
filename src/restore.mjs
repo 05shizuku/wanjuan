@@ -9,7 +9,7 @@ export class Restorer {
     this.blocks = blocks;
   }
 
-  decompress(blockId, mode = 'context', _visited = null) {
+  decompress(blockId, mode = 'context', _path = []) {
     // v0.7.7 P2-1(D)：blockId 白名单——模型可传 ../ 构造路径穿越读目录外文件；
     // 块 id 本来就是 b<数字> 生成，不匹配直接拒绝（在 API 边界拦截，工具层免重复校验）。
     if (!/^b\d+$/.test(String(blockId ?? ''))) {
@@ -21,12 +21,14 @@ export class Restorer {
       throw new BlockError('BAD_MODE', `未知的 decompress mode: ${mode}（须为 context 或 file）`);
     }
     // 复审 R11（片E2a P3）：promote 环保护——手编/损坏账本含环状 promote（b1↔b2）时
-    // 递归曾无限栈溢出抛裸 RangeError；visited 集合截断并带 code 报环链
-    const visited = _visited ?? new Set();
-    if (visited.has(blockId)) {
-      throw new BlockError('PROMOTE_CYCLE', `promote 层级含环（${[...visited, blockId].join('→')}）——账本损坏，请检查 promote 事件`);
+    // 递归曾无限栈溢出抛裸 RangeError。
+    // 复审 R19（R4 P3）：改路径数组语义——visited 集合跨兄弟分支共享曾把菱形 promote
+    //（同一子块被两个父引用，库 API 允许落盘的合法状态）误判为环并永久失败；
+    // 路径数组天然按当前递归链判环（菱形放行、真环仍捕获）
+    if (_path.includes(blockId)) {
+      throw new BlockError('PROMOTE_CYCLE', `promote 层级含环（${[..._path, blockId].join('→')}）——账本损坏，请检查 promote 事件`);
     }
-    visited.add(blockId);
+    const path = [..._path, blockId];
     const block = this.ledger.getBlock(blockId);
     if (!block) {
       throw new BlockError('BLOCK_NOT_FOUND', `块 ${blockId} 不存在于账本中`);
@@ -49,7 +51,7 @@ export class Restorer {
         const paths = [];
         for (const childId of block.children) {
           if (!this.ledger.getBlock(childId)) continue;
-          const r = this.decompress(childId, 'file', visited);
+          const r = this.decompress(childId, 'file', path);
           if (Array.isArray(r)) paths.push(...r);
           else if (typeof r === 'string') paths.push(r);
           // null（子父块全 gone）静默 skip
@@ -59,7 +61,7 @@ export class Restorer {
       const allMsgs = [];
       for (const childId of block.children) {
         if (!this.ledger.getBlock(childId)) continue; // 已展开的子块跳过
-        const r = this.decompress(childId, mode, visited);
+        const r = this.decompress(childId, mode, path);
         // 复审 R11（片D P1-1）：context 模式同款字符串守卫（file 模式 C-P1-4 已修，此处
         // 漏修）——子块为父块且其 children 全部已 unfold 时 decompress 返回幂等提示
         // 字符串，spread 拆成单字符混入消息流直达模型；null（子父块全 gone）静默 skip

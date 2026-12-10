@@ -453,7 +453,14 @@ export class Ledger {
       this.messages.clear();
       this.blocks.clear();
       this.degraded.length = 0;
-      this._replay();
+      try {
+        this._replay();
+      } catch (e) {
+        // 复审 R19（R1 P3）：清空后重放失败（IO 瞬时锁/AV 占用）内存态掏空——
+        // 重试一次（盘面完好、重启自愈），仍失败向上传播且 degrade 可见化
+        this._degrade('compact-replay-retried');
+        this._replay();
+      }
     } finally {
       // 复审 R11（片A2 P3）：_replay 抛错（store IO 异常）时复位不可达会卡死
       // pendingCompress 与自压缩计数——finally 必达

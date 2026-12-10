@@ -180,8 +180,14 @@ try {
 } catch { console.log('  models-calib.json: ✗ 不存在或不可读（k̂ 持久化未生效？）'); }
 try {
   const lk = JSON.parse(readFileSync(join(dir, 'wanjuan.lock'), 'utf8'));
-  const ageMin = Math.round((Date.now() - (lk.at || 0)) / 60000);
-  console.log(`  wanjuan.lock: ✓ 持锁 pid=${lk.pid} boot=${lk.boot}（${ageMin} 分钟前获取）——根锁在岗，第二实例将只读`);
+  // 复审 R19（R4 P3）：字段校验与 report.mjs 同族——JSON 合法但缺 pid/at 的锁文件
+  // 不再打印「约 2900 万分钟前」假时间戳误导在岗判断
+  if (!lk || !Number.isFinite(lk.pid) || lk.pid <= 0) {
+    console.log(`  wanjuan.lock: ⚠ 存在但字段异常（疑似损坏）：${JSON.stringify(lk).slice(0, 80)}`);
+  } else {
+    const ageMin = Number.isFinite(lk.at) ? Math.round((Date.now() - lk.at) / 60000) : null;
+    console.log(`  wanjuan.lock: ✓ 持锁 pid=${lk.pid} boot=${lk.boot}（${ageMin === null ? '获取时间未知' : `${ageMin} 分钟前获取`}）——根锁在岗，第二实例将只读`);
+  }
 } catch (e) {
   // v0.10.2 复审 R5（片3b P3-6）：区分「无锁文件」与「半截/损坏」——后者按「无实例持锁」
   // 报告会误导排查（与 report.mjs C-P2-3 的区分口径对齐）

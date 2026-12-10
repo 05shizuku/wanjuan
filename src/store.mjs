@@ -157,7 +157,11 @@ export class Store {
             try {
               const buf = Buffer.alloc(1);
               readSync(fd, buf, 0, 1, st.size - 1);
-              if (buf[0] !== 0x0A) appendFileSync(cur, '\n', 'utf8');
+              if (buf[0] !== 0x0A) {
+                appendFileSync(cur, '\n', 'utf8');
+                // 复审 R19（R1 P3）：补写的 1 字节计入 _segSize——否则永久低估推迟 roll
+                this._segSize = (this._segSize ?? 0) + 1;
+              }
             } finally { closeSync(fd); }
           }
         }
@@ -169,12 +173,14 @@ export class Store {
       appendFileSync(this._currentSegPath(), line, 'utf8');
     } catch (e) {
       // 复审 R11（片A ②）：主写入部分失败（ENOSPC 留半行）后重置尾查标记——
-      // 下次 append 重查尾字节补 '\n'，半行不再与新事件拼接（R10 修复残余缝隙）
+      // 下次 append 重查尾字节补 '\n'，半行不再与新事件拼接（R10 修复残余缝隙）。
+      // 复审 R19（R1 P3）：部分写入已让盘上文件增长 N 字节——statSync 实测回填
+      // _segSize（内存计数与盘面一致），不再按陈旧值推迟 roll
       this._tailChecked = undefined;
+      try { this._segSize = statSync(this._currentSegPath()).size; } catch { this._segSize = undefined; }
       throw e;
     }
-    if (this._segSize === undefined) this._segSize = 0;
-    this._segSize += Buffer.byteLength(line);
+    this._segSize = (this._segSize ?? 0) + Buffer.byteLength(line);
     return clean; // v0.10.2 复审 P2-2：正常路径 === ev；消毒路径返回可序列化副本（内存/盘一致）
   }
 
