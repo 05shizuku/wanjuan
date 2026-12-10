@@ -12,7 +12,11 @@ const SEG_RE = /^ledger\.(\d{4})\.jsonl$/;
 function _safeStr(thunk) {
   try {
     const v = thunk();
-    return v === undefined || v === null ? v : String(v);
+    if (v === undefined || v === null) return v;
+    // 复审 R11（片A ⑤）：BigInt 与 _sanitize 同格式（'123n'）——两路径类型漂移会让
+    // messages.get(原 id) 永不命中，宿主重投每轮重复落盘
+    if (typeof v === 'bigint') return `${v}n`;
+    return String(v);
   } catch { return '[unstringifiable]'; }
 }
 
@@ -159,7 +163,14 @@ export class Store {
         //（权限/IO，catch 吞）后下次 append 重试，半行隔离不再永久跳过
       } catch { this._tailChecked = undefined; }
     }
-    appendFileSync(this._currentSegPath(), line, 'utf8');
+    try {
+      appendFileSync(this._currentSegPath(), line, 'utf8');
+    } catch (e) {
+      // 复审 R11（片A ②）：主写入部分失败（ENOSPC 留半行）后重置尾查标记——
+      // 下次 append 重查尾字节补 '\n'，半行不再与新事件拼接（R10 修复残余缝隙）
+      this._tailChecked = undefined;
+      throw e;
+    }
     if (this._segSize === undefined) this._segSize = 0;
     this._segSize += Buffer.byteLength(line);
     return clean; // v0.10.2 复审 P2-2：正常路径 === ev；消毒路径返回可序列化副本（内存/盘一致）

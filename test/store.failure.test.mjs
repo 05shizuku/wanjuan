@@ -117,7 +117,7 @@ test('append：终极兜底骨架自身免疫 BigInt k/id（复审 R3，二次�
     const ev = { k: 1n, id: 'm9', content: hostile };
     let stored;
     assert.doesNotThrow(() => { stored = s.append(ev); }, '兜底不得抛错冒泡');
-    assert.equal(stored.k, '1', '骨架 k 字符串化（BigInt 1n → "1"）');
+    assert.equal(stored.k, '1n', '骨架 k 字符串化（R11：BigInt 与 _sanitize 同格式 123n）');
     assert.equal(stored.id, 'm9');
     assert.equal(stored.degraded, 'unserializable-event', '骨架降级标记');
     const state = s.replay();

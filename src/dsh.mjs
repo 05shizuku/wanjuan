@@ -1269,8 +1269,12 @@ export function apply(ctx, config = {}) {
       } catch {}
       plugin._lastBridgeTimeout = timeoutMs; // 测试与诊断挂钩
       let timeoutRej;
+      let timedOut = false; // 复审 R11（片B1 P2）：状态标志替代文案匹配——自设 abort reason 是英文
+      //（'wanjuan: bridge timeout'），宿主在 abort 监听器内同步 reject 时 race 以英文
+      // reason 先 settle，中文文案匹配失效致宽限窗漏设（双 end 回归面）
       const timeoutP = new Promise((_, rej) => { timeoutRej = rej; });
       const bridgeTimer = setTimeout(() => {
+        timedOut = true;
         try { ac.abort(new Error('wanjuan: bridge timeout')); } catch {}
         timeoutRej(new Error(`M3.5：桥接超时（${Math.round(timeoutMs / 1000)}s，宿主摘要未返回）`));
       }, timeoutMs);
@@ -1329,7 +1333,7 @@ export function apply(ctx, config = {}) {
           const low = msg.toLowerCase(); // 复审 R11（片B1 P2）：锁措辞判定小写化所需的局部小写视图
           // v0.7.6 P0-2(C2)：桥接超时 ≠ 宿主停止——abort 不保证宿主中止，孤儿压缩可能仍在跑。
           // 宽限窗内 busyLockRepair 不得对该会话补 end（补偿 end + 迟到真 end = 双 end = 会话消失）。
-          if (msg.includes('桥接超时')) {
+          if (msg.includes('桥接超时') || timedOut) {
             (plugin._bridgeLimbo ??= new Map()).set(sid, Date.now() + timeoutMs + 60000);
           }
           // v0.6.9 风险一：崩溃遗留压缩锁——无其他在途桥接时补写补偿 end 并重试一次
@@ -1346,8 +1350,10 @@ export function apply(ctx, config = {}) {
                 // bridgeTimer，此处裸 await 在宿主挂起时永不 settle → .finally 不执行 →
                 // _bridgeInFlight 永久 +1（僵尸豁免被永久污染、foldSeq 链卡死）。
                 let retryTimer;
+                let retryTimedOut = false; // 复审 R11（片B1 P2）：同主路径状态标志（英文 abort reason 传播时中文匹配失效）
                 const retryTimeout = new Promise((_, rej) => {
                   retryTimer = setTimeout(() => {
+                    retryTimedOut = true;
                     try { ac.abort(new Error('wanjuan: retry timeout')); } catch {}
                     rej(new Error(`M3.5：解锁重试超时（${Math.round(timeoutMs / 1000)}s）`));
                   }, timeoutMs);
@@ -1378,7 +1384,7 @@ export function apply(ctx, config = {}) {
                   }
                   // 复审 R10（片B P3）：重试超时与主路径同设宽限窗——abort 不保证宿主中止，
                   // 孤儿摘要可能仍在跑，busyLockRepair 补 end 前需宽限窗防双 end
-                  if (msg.includes('桥接超时') || msg.includes('重试超时')) {
+                  if (msg.includes('桥接超时') || msg.includes('重试超时') || retryTimedOut) {
                     (plugin._bridgeLimbo ??= new Map()).set(sid, Date.now() + timeoutMs + 60000);
                   }
                   classifyBridgeError(sid, blockId, msg);

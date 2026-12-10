@@ -50,6 +50,9 @@ export class Ledger {
 
   _apply(ev) {
     if (ev.k === 'msg') {
+      // 复审 R11（片A ①）：append 骨架降级事件（序列化+消毒双失败）不物化为 active
+      // 假消息（无 content/tok=0 会污染水位与 getActiveMessages）
+      if (ev.degraded === 'unserializable-event') { this._degrade('unserializable-event'); return; }
       if (!this.messages.has(ev.id)) this.messages.set(ev.id, { ev, status: 'active' });
     } else if (ev.k === 'mut') {
       const m = this.messages.get(ev.id);
@@ -158,6 +161,11 @@ export class Ledger {
           }
         }
         this.blocks.delete(ev.block);
+        // 复审 R11（片A ③）：清理子块悬挂的 promotedInto——父块被同块 fold 覆盖后 unfold
+        // 删除，子块 promotedInto 悬挂指向已删块会让 getLeafBlocks 永久漏子块
+        for (const b of this.blocks.values()) {
+          if (b.promotedInto === ev.block) b.promotedInto = undefined;
+        }
       }
     } else if (ev.k === 'promote') {
       let parent = this.blocks.get(ev.parent);
