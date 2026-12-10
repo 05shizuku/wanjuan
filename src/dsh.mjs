@@ -1096,9 +1096,16 @@ export function apply(ctx, config = {}) {
   const classifyBridgeError = (sid, blockId, msg) => {
     if (msg.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
     // 复审 R10（片B P3）：'too long' 子串过宽（"took too long" 类非超窗口错误会被误判
-    // skip 终态致块永久失桥）——要求同时含 token/context 字样才按超窗口分类
-    if (msg.includes('context length') || msg.includes('maximum context')
-      || (msg.includes('too long') && (msg.includes('token') || msg.includes('context')))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
+    // skip 终态致块永久失桥）——要求同时含 token/context 字样才按超窗口分类；
+    // 复审 R11（片B P2）：收紧漏了真实 provider 超窗文案（z.ai "Prompt too long"、
+    // Bedrock "input is too long for requested model"、OpenAI "exceeds the context
+    // window"）——按 pi-ai overflow 措辞表扩充，小写化匹配；这些块此前退化为 failed
+    // 30min 冷却循环每轮白烧摘要 LLM
+    const low = msg.toLowerCase();
+    if (low.includes('context length') || low.includes('maximum context')
+      || low.includes('prompt too long') || low.includes('exceeds the context window')
+      || low.includes('input is too long')
+      || (low.includes('too long') && (low.includes('token') || low.includes('context')))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
     if (msg.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
     if (msg.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
     if (msg.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }

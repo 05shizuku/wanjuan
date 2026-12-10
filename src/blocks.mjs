@@ -74,7 +74,15 @@ export class BlocksManager {
     if (!existsSync(path)) {
       throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${path}），请运行 reconcile`);
     }
-    const text = readFileSync(path, 'utf8');
+    let text;
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch (e) {
+      // 复审 R11（片C1 P3-1）：rawRef 解析为目录（手编账本 rawRef='' → resolved=base
+      // 通过前缀检查）时 existsSync 通过但 readFileSync 抛原生 EISDIR——归一为
+      // BlockError 语义码，上层按 code 分支不再误判
+      throw new BlockError(e?.code === 'EISDIR' ? 'RAW_MISSING' : 'RAW_UNREADABLE', `块 ${blockId} 的原文不可读（${e?.code ?? e?.message ?? e}）：${path}`);
+    }
     const out = [];
     const lines = text.split('\n');
     let bad = 0;
