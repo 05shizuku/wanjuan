@@ -219,7 +219,9 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       let ownerSid = null;
       let ownerCorrupt = false;
       try { ownerSid = JSON.parse(readFileSync(join(this.dir, 'owner.json'), 'utf8')).sid ?? null; } catch { ownerCorrupt = existsSync(join(this.dir, 'owner.json')); }
-      if (ownerCorrupt) console.warn('[wanjuan] owner.json 解析失败（疑似写入中断），已拒绝根目录收编，会话走独立目录'); // v0.7.6 P2(C1)
+      // 复审 R21（L2 P3）：console 是 Electron 生产死信道（R12-P3-1 台账教训）——
+      // 收编失败信号改 pushLog（与 245 行 dirmapping 同族），内存日志环与落盘日志可见
+      if (ownerCorrupt) this.pushLog('warn', '[wanjuan] owner.json 解析失败（疑似写入中断），已拒绝根目录收编，会话走独立目录'); // v0.7.6 P2(C1)
       const legacyReady = ownerSid !== null ? key === ownerSid : (!ownerCorrupt && this._legacyAdopted !== true && !existsSync(join(this.dir, 'sessions')));
       const baseSid = key.replace(/[^\w.-]/g, '_').slice(0, 80) || 'default';
       // v0.7.9 P2-6：目录名碰撞防护——清洗映射多对一（a/b 与 a:b 同为 a_b；80 字截断）。
@@ -258,7 +260,9 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
           // v0.7.7 E2-6/E1-P2-3：写失败不得静默——sessions/ 一旦存在，重启后原 owner 会话
           // 将映射到空目录（根账本历史不可达）。_legacyAdopted 回退，下次 getOrCreate 重试补写。
           this._legacyAdopted = false;
-          console.warn(`[wanjuan] owner.json 写入失败（收编归属未持久化，将重试）：${e.message}`);
+          // 复审 R21（L2 P3）：与 222 行同族——console 死信道改 pushLog（根账本历史
+          // 不可达风险必须生产可见）
+          this.pushLog('warn', `[wanjuan] owner.json 写入失败（收编归属未持久化，将重试）：${e.message}`);
         }
       }
       // 复审 R11（片C2 ③）：estimator loud warn 接入 pushLog——calib 损坏/模型条目非法
