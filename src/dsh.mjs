@@ -975,7 +975,12 @@ export function apply(ctx, config = {}) {
           plugin._calibSavedAt.set(sessionId, nowTs);
         }
       }
-    } catch {}
+    } catch (e) {
+      // 复审 R17（I2 P3）：与 estimate.mjs calib 落盘同族——写失败 loud（磁盘满/EPERM
+      // 静默中断会让重启回账面 k̂ 预测，真实水位止血失效且零信号；节流戳成功后才置，
+      // 失败会持续重试，loud 不刷屏）
+      try { plugin.pushLog('warn', `会话校准状态落盘失败：${e?.message ?? e}`); } catch {}
+    }
   };
 
   // ===== M3.6：动态窗口感知（跟随实际服务模型自适应）=====
