@@ -55,7 +55,11 @@ function auditSession(sessDir, label) {
     }
   }
   // 3. 磁盘块文件对账（孤儿检测）
-  const diskBlocks = readdirSync(sessDir).filter((f) => /^block\..+\.json$/.test(f) && !f.includes('.raw.'));
+  // 复审 R11（片D P3-3）：readdirSync 包 try——子目录枚举抛错（权限/占用）不再崩整个审计
+  let diskBlocks = [];
+  try {
+    diskBlocks = readdirSync(sessDir).filter((f) => /^block\..+\.json$/.test(f) && !f.includes('.raw.'));
+  } catch { diskBlocks = []; }
   const ledgerBlockIds = new Set(blocks.map((b) => b.id));
   for (const f of diskBlocks) {
     const id = f.replace(/^block\./, '').replace(/\.json$/, '');

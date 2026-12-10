@@ -177,11 +177,12 @@ export class Diagnoser {
       }
     }
 
-    const hitRate = input === 0 ? 0 : cached / input;
+    // 复审 R11（片D P3-2）：cached>input 异常遥测时命中率 >100%——min(1,·) 钳制
+    const hitRate = input === 0 ? 0 : Math.min(1, cached / input);
     // v0.9.0-m5.8 复审 R2-P3-2：环境击穿（restart/abort）同样剥离出核心分母——
     // 它们不是万卷可改善的 miss，留在分母会系统性压低 coreHitRate
     const coreInput = input - hostMissTok - upstreamMissTok - envMissTok;
-    const coreHitRate = coreInput <= 0 ? hitRate : cached / coreInput;
+    const coreHitRate = coreInput <= 0 ? hitRate : Math.min(1, cached / coreInput);
 
     return {
       total: rs.length,

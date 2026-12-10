@@ -1,5 +1,5 @@
 // src/restore.mjs
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { BlockError } from './blocks.mjs';
 
 export class Restorer {
@@ -65,8 +65,17 @@ export class Restorer {
       // 按 seq 升序返回——readRaw 按写入顺序读出，模型必须看到时间线连贯的历史
       return rawMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     } else if (mode === 'file') {
-      // 修：rawRef 是文件名（block.b1.raw.jsonl），正确路径在 blocks.dir 下
-      return join(this.blocks.dir, block.rawRef || `block.${blockId}.raw.jsonl`);
+      // 修：rawRef 是文件名（block.b1.raw.jsonl），正确路径在 blocks.dir 下。
+      // 复审 R11（片D P2-1）：file 模式同 readRaw 的 R15-P3-3 越界校验——context 模式
+      // 经 readRaw 有防线，file 模式直返路径曾绕过（同防线家族漏网）
+      const rawPath = join(this.blocks.dir, block.rawRef || `block.${blockId}.raw.jsonl`);
+      const base = resolve(this.blocks.dir);
+      const prefix = base.endsWith(sep) ? base : base + sep;
+      const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      if (!norm(resolve(rawPath)).startsWith(norm(prefix))) {
+        throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(block.rawRef).slice(0, 80)}`);
+      }
+      return rawPath;
     } else {
       throw new Error(`未知的 decompress mode: ${mode}`);
     }
