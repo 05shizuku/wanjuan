@@ -71,9 +71,10 @@ export class Diagnoser {
     if (this.readOnly) return null; // v0.8.0 根锁：只读实例不写共享遥测（requests.jsonl 为 append 型，双进程交错会撕裂半行）
     // 复审 R11（片D P2）：落盘前数值校验——classifyMiss:22-23 的 typeof 守卫未贯彻到
     // 落盘，宿主一次非数值 usage（字符串经 normalizeUsage 算术拼接）会让
-    // rec.input/missTok=NaN/字符串落盘，一条坏行污染整份月报（hitRate/byOwner 全 NaN）
-    const input = Number.isFinite(usage?.input_tokens) ? usage.input_tokens : 0;
-    const cached = Number.isFinite(usage?.cached) ? usage.cached : 0;
+    // rec.input/missTok=NaN/字符串落盘，一条坏行污染整份月报（hitRate/byOwner 全 NaN）。
+    // 复审 R11（片D P3）：负值同款钳制（isFinite 放过负数 → hitRate 负百分比直印月报）
+    const input = Number.isFinite(usage?.input_tokens) ? Math.max(0, usage.input_tokens) : 0;
+    const cached = Number.isFinite(usage?.cached) ? Math.max(0, usage.cached) : 0;
     const missTok = Math.max(0, input - cached);
     const missKind = overrideMissKind || classifyMiss({ usage, est, divergeAt, baseline, context: context ?? {} });
 

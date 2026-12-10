@@ -60,7 +60,9 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
     const s = typeof v === 'string' ? v.trim() : v;
     if (s === '') return NaN; // R11（片B1 P3）：空白字符串不再静默归 0
     const n = Number(s);
-    return Number.isFinite(n) ? n : NaN;
+    // 复审 R11（片B1 P3）：负值拒绝（token 数不可为负——负值直通会让水位分子为负）
+    if (!Number.isFinite(n) || n < 0) return NaN;
+    return n;
   };
   if (usage.inputTokens !== undefined) {
     // 宿主契约：inputTokens = miss，cacheReadTokens = cached
@@ -120,10 +122,13 @@ function recordOne(wj, message, at, seq, plugin = null, sid = null) {
     id,
     // v0.9.0-m5.8 复审 R2-P3-5：字符串数字 tok 无损归一（"123"→123），非数值才回退估算
     // R15-P3-1：null/undefined/空串不得走 Number() 归零（Number(null)=0 曾把宿主形态漂移
-    // 的 tok:null 记成 0 tok——水位系统性低估）；显式剔除后回退 estimateTok
+    // 的 tok:null 记成 0 tok——水位系统性低估）；显式剔除后回退 estimateTok。
+    // 复审 R11（片B1 P3）：布尔/数组排除（Number(true)=1、Number([])=0 曾通过且无
+    // estimateTok 回退——与 normalizeUsage.num() 同型加固）
     tok: (() => {
       const t = message.tok;
-      const n = (t === undefined || t === null || t === '') ? NaN : Number(t);
+      if (t === undefined || t === null || t === '' || typeof t === 'boolean' || Array.isArray(t)) return estimateTok(message.content);
+      const n = Number(t);
       return Number.isFinite(n) && n >= 0 ? n : estimateTok(message.content);
     })(),
     content: message.content,
@@ -602,6 +607,11 @@ function buildTools(plugin) {
         // 旧闸门的前提「context 恢复需要写账本（recordUnfold）」已随消费语义一并退役。
         const wj = plugin._currentWj(); // 模型不知道 sessionId，跟随当前活跃会话
         const res = wj.restorer.decompress(args.blockId, args.mode ?? 'context');
+        // 复审 R11（片D P3）：null = 父块 children 全 gone（幂等）——转提示文案
+        //（原实现返回字符串提示，null 化后由此处统一转译）
+        if (res === null) {
+          return `块 ${args.blockId} 的子块已全部展开过（无剩余可恢复内容）`;
+        }
         // v0.8.2（方案③）：档案免责声明——decompress 取回的是万卷自己存的副本，
         // 宿主表面被折的那段模型看到的仍是摘要；防止把档案调阅当当前记忆。
         if (Array.isArray(res)) {
@@ -910,8 +920,9 @@ export function apply(ctx, config = {}) {
       nowT: Date.now(),
     };
     // v0.9.0-m5.8 复审 R2-P3-1：折叠打点一次性消费（回归设计稿「折叠后首请求」语义）——
-    // 旧实现只设不清，折叠后 120s 内所有 miss 都进 EXPECTED 桶，窗口内真实异常会被吞没
-    if (foldAt !== undefined) plugin._lastFoldAt?.delete(sessionId);
+    // 旧实现只设不清，折叠后 120s 内所有 miss 都进 EXPECTED 桶，窗口内真实异常会被吞没。
+    // 复审 R11（片B2 P3）：消费移到 record 正常完成（含 readOnly 返回 null）之后——
+    // record 抛错（IO 失败）时打点保留，归因窗口不丢
     try {
       const recOut = wj.diagnoser.record({
         usage: usageObj,
@@ -926,6 +937,7 @@ export function apply(ctx, config = {}) {
         boot: _boot, // v0.9.0-m5.7：boot 戳入档（restart 归因 + 跨进程追溯）
       });
       if (recOut) plugin._lastDiagRecord?.set(sessionId, recOut); // v0.9.0-m5.7：遥测缓存前滚
+      if (foldAt !== undefined) plugin._lastFoldAt?.delete(sessionId);
     } catch (e) {
       plugin.pushLog('warn', `diagnoser.record fail: ${e.message}`);
     }
@@ -1135,7 +1147,8 @@ export function apply(ctx, config = {}) {
     if (low.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
     if (low.includes('context length') || low.includes('maximum context')
       || low.includes('prompt too long') || low.includes('exceeds the context window')
-      || low.includes('input is too long') || low.includes('maximum number of tokens')
+      || low.includes('input is too long')
+      || (low.includes('maximum number of tokens') && !low.includes('per minute'))
       || (low.includes('too long') && (low.includes('token') || low.includes('context') || low.includes('prompt'))
         && !low.includes('deadline'))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
     if (low.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
@@ -1749,7 +1762,15 @@ export function apply(ctx, config = {}) {
                 // 强折路径漏接——nudge 候选被强折后 reject 状态泄漏）
                 try { wj.nudge.pruneFolded(new Set(batch.map((m) => m.id))); } catch {}
                 plugin._lastFoldAt?.set(sessionId, Date.now()); // v0.9.0-m5.7：折叠打点（compress-repay 归因窗口起点）
-                if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
+                if (wj.ledger.getDegraded().includes('stub-snapshot-skipped')) {
+                  // 复审 R11（片B2 P3）：30 分钟节流——degraded Set 只增不减，标记置位后
+                  // 持续高危会话每批成功折叠都会重复 pushLog 同一条 warn（挤占日志环）
+                  const lastStub = plugin._lastDivergeLog?.get(sessionId + '|stub') ?? 0;
+                  if (Date.now() - lastStub > 30 * 60 * 1000) {
+                    plugin._lastDivergeLog.set(sessionId + '|stub', Date.now());
+                    plugin.pushLog('warn', `块 ${blockId} 超 2 万条未携带消息快照（字节防膨胀保险丝，stub 三无退化）`); // 复审 F3：保险丝信号 loud
+                  }
+                }
                 // M3.5：账本折完，桥接宿主原生压缩，把真实会话日志的同段区间也收掉（批间串行）
                 const seqs = batch.map((m) => m.seq).filter((s) => typeof s === 'number');
                 if (seqs.length > 0) {

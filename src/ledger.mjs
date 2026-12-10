@@ -51,7 +51,15 @@ export class Ledger {
   _apply(ev) {
     // 复审 R11（片A ①/P2）：append 骨架降级事件（序列化+消毒双失败，仅 k/id/degraded/note）
     // 守卫上提对全 k 生效——k='fold'/'promote' 骨架重放曾留幽灵块 + assertInvariants 永久抛错
-    if (ev && ev.degraded === 'unserializable-event') { this._degrade('unserializable-event'); return; }
+    if (ev && ev.degraded === 'unserializable-event') {
+      // R11（片A wf）：k='msg' 骨架物化为 evicted 占位——同 id 重投幂等去重生效
+      //（不再每轮重复落盘骨架+warn）、不计水位、不污染 getActiveMessages
+      if (ev.k === 'msg' && !this.messages.has(ev.id)) {
+        this.messages.set(ev.id, { ev: { k: 'msg', id: ev.id, degraded: ev.degraded }, status: 'evicted' });
+      }
+      this._degrade('unserializable-event');
+      return;
+    }
     if (ev.k === 'msg') {
       if (!this.messages.has(ev.id)) this.messages.set(ev.id, { ev, status: 'active' });
     } else if (ev.k === 'mut') {

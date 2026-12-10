@@ -97,7 +97,11 @@ export class BlocksManager {
       const line = lines[i];
       if (!line.trim()) continue;
       try {
-        out.push(JSON.parse(line));
+        const o = JSON.parse(line);
+        // 复审 R11（片D P3）：null/标量行按坏行计——sort 比较器解引用会抛裸 TypeError
+        // 且绕过「坏行报行号」诊断口径（readAll/lastRecord 守卫族对齐）
+        if (o && typeof o === 'object' && !Array.isArray(o)) out.push(o);
+        else bad += 1;
       } catch (e) {
         if (!tolerant) throw new BlockError('RAW_CORRUPT_LINE', `块 ${blockId} 的原文第 ${i + 1} 行不可解析：${line.slice(0, 80)}`);
         bad += 1;

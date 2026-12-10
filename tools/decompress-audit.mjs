@@ -90,12 +90,14 @@ for (const sdir of sessions) {
   console.log(`[SESSION] ${sdir}`);
   console.log(`   unfold 事件数（v0.10.1 起 decompress 只读不落 unfold，现仅反映 wj_unfold 修复路径）：${r.unfolds.length}`);
   for (const u of r.unfolds) {
-    console.log(`     - 块 ${u.block}，why=${u.why}，近似时间 ${u.approxAt ? new Date(u.approxAt).toISOString() : '未知'}`);
+    // 复审 R11（片D wf ⑤）：巨大有限值（|t|>8.64e15）同款范围守卫（三工具对齐）
+    const okT = (t) => Number.isFinite(t) && Math.abs(t) <= 8.64e15;
+    console.log(`     - 块 ${u.block}，why=${u.why}，近似时间 ${okT(u.approxAt) ? new Date(u.approxAt).toISOString() : '未知'}`);
   }
   console.log(`   input>50K 的请求数：${r.bigRequests.length}`);
   // v0.10.2 复审 R5（片3b P3-5）：t 缺失/非法时 new Date(...).toISOString() 抛 RangeError
   // 崩整个脚本——与 L82 unfold 行的同款防护对齐（daily-snapshot C-P3-15 同族）
-  const fmtT = (t) => (Number.isFinite(t) ? new Date(t).toISOString() : '时间未知');
+  const fmtT = (t) => ((Number.isFinite(t) && Math.abs(t) <= 8.64e15) ? new Date(t).toISOString() : '时间未知');
   for (const b of r.bigRequests.slice(0, 20)) {
     console.log(`     - ${fmtT(b.t)} input=${b.input} estBy=${b.estBy} miss=${b.missKind}`);
   }

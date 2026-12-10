@@ -22,9 +22,11 @@ export class Restorer {
     // 父块递归展开
     if (block.children && block.children.length > 0) {
       // v0.7.6 P2(C1)：子块已全部展开过时返回幂等提示，而非递归抛 BLOCK_NOT_FOUND。
+      // 复审 R11（片D P3）：全 gone 改返回 null——递归内调用方 skip（字符串提示与
+      // file 模式真路径混流曾污染路径数组），顶层由 dsh 工具转提示文案
       const gone = block.children.filter((c) => !this.ledger.getBlock(c));
       if (gone.length === block.children.length) {
-        return `块 ${blockId} 的子块已全部展开过（无剩余可恢复内容）`;
+        return null;
       }
       // v0.9.0-m5.6（复审 C-P1-4，P1）：file 模式子块返回的是路径字符串——旧代码
       // push(...string) 把路径拆成单字符数组（实证 150 个单字符）。file 模式收集路径数组。
@@ -35,6 +37,7 @@ export class Restorer {
           const r = this.decompress(childId, 'file');
           if (Array.isArray(r)) paths.push(...r);
           else if (typeof r === 'string') paths.push(r);
+          // null（子父块全 gone）静默 skip
         }
         return paths;
       }
@@ -44,8 +47,8 @@ export class Restorer {
         const r = this.decompress(childId, mode);
         // 复审 R11（片D P1-1）：context 模式同款字符串守卫（file 模式 C-P1-4 已修，此处
         // 漏修）——子块为父块且其 children 全部已 unfold 时 decompress 返回幂等提示
-        // 字符串，spread 拆成单字符混入消息流直达模型
-        if (typeof r === 'string') continue;
+        // 字符串，spread 拆成单字符混入消息流直达模型；null（子父块全 gone）静默 skip
+        if (typeof r === 'string' || r === null) continue;
         allMsgs.push(...r);
       }
       // v0.6.25：聚合后按 seq 升序——子块各自有序不代表拼接有序
@@ -97,7 +100,9 @@ export class Restorer {
       if (!r) continue;
       if (m.ev.content === undefined) {
         needed += 1;
-        if (r.content !== undefined) { m.ev.content = r.content; filled += 1; }
+        // 复审 R11（片D P3）：content 类型守卫——raw 行 content 非字符串（数字/null/对象）
+        // 不回灌（下游按字符串消费）
+        if (typeof r.content === 'string') { m.ev.content = r.content; filled += 1; }
       }
       if (m.ev.cls === undefined && typeof r.cls === 'string') m.ev.cls = r.cls;
       if (m.ev.gen === undefined && Number.isFinite(r.gen)) m.ev.gen = r.gen;

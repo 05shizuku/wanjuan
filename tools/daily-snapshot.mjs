@@ -159,7 +159,10 @@ console.log('[极端会话 k̂ 尾部（按记录数前 3）]');
 for (const s of top3) {
   const l = s.last;
   // v0.9.0-m5.6（复审 C-P3-15）：t 缺失不再 RangeError 崩哨兵；khat 缺失显示 ? 而非 NaN
-  const tStr = Number.isFinite(l.t) ? new Date(l.t).toISOString().slice(5, 16) : '时间未知';
+  // 复审 R11（片D wf ⑤）：巨大有限值（|t|>8.64e15）绕过 isFinite——toISOString 抛
+  // RangeError 中断哨兵后续 3-5 节（C-P3-15 修复意图的残留盲区）
+  const okT = Number.isFinite(l.t) && Math.abs(l.t) <= 8.64e15;
+  const tStr = okT ? new Date(l.t).toISOString().slice(5, 16) : '时间未知';
   // 复审 R10（片D2 ⑤）：Number(null)/Number('') 折算为 0——khat 缺失显 '?'（C-P3-15 口径）
   const kStr = (l.khat == null || l.khat === '' || !Number.isFinite(Number(l.khat))) ? '?' : Number(l.khat).toFixed(3);
   console.log(`  ${s.f.replace(dir + '/', '').replace(dir, '.')} 共${s.n}条 | 最新: ${tStr} input=${Number.isFinite(l.input) ? l.input : '?'} khat=${kStr}`);

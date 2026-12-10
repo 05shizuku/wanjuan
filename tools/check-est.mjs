@@ -20,7 +20,9 @@ console.log('总记录数:', rows.length, `(跳过坏行 ${lines.length - rows.l
 if (rows.length === 0) process.exit(0);
 
 // 复审 R10（片D2 ⑤）：khat null/'' 不再经 Number() 折算为 0 显示——缺失显 '?'（C-P3-15 口径）
-const fmt = (i, r) => `[${i}] t=${Number.isFinite(r.t) ? new Date(r.t).toISOString() : '?'} input=${r.input} estBy=${r.estBy} khat=${(r.khat == null || r.khat === '' || !Number.isFinite(Number(r.khat))) ? '?' : Number(r.khat)}`;
+// 复审 R11（片D wf ⑤）：t 巨大有限值（|t|>8.64e15）同款范围守卫（toISOString 抛 RangeError）
+const okT = (t) => Number.isFinite(t) && Math.abs(t) <= 8.64e15;
+const fmt = (i, r) => `[${i}] t=${okT(r.t) ? new Date(r.t).toISOString() : '?'} input=${r.input} estBy=${r.estBy} khat=${(r.khat == null || r.khat === '' || !Number.isFinite(Number(r.khat))) ? '?' : Number(r.khat)}`;
 
 console.log('--- 前 5 条 ---');
 rows.slice(0, 5).forEach((r, i) => console.log(fmt(i, r)));
