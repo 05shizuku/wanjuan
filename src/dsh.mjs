@@ -618,6 +618,12 @@ function buildTools(plugin) {
         if (res === null) {
           return `块 ${args.blockId} 的子块已全部展开过（无剩余可恢复内容）`;
         }
+        // 复审 R16（片E2a P2）：file 模式父块返回路径数组——与 context 消息数组消费分离
+        //（路径不占 token 预算、不进「原文」包装——原实现把路径当消息逐条 estimateTok
+        //（恒 1 tok）后装进「原文」字段，契约错配；此修复曾在 2dc0d32 引入后意外丢失，补回）
+        if (args.mode === 'file' && Array.isArray(res)) {
+          return { 说明: '以下为档案 raw 文件路径（file 模式，路径已做越界与存在性校验，按需读取）', 路径: res };
+        }
         // v0.8.2（方案③）：档案免责声明——decompress 取回的是万卷自己存的副本，
         // 宿主表面被折的那段模型看到的仍是摘要；防止把档案调阅当当前记忆。
         if (Array.isArray(res)) {
