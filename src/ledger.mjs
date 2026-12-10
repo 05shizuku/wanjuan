@@ -49,10 +49,10 @@ export class Ledger {
   }
 
   _apply(ev) {
+    // 复审 R11（片A ①/P2）：append 骨架降级事件（序列化+消毒双失败，仅 k/id/degraded/note）
+    // 守卫上提对全 k 生效——k='fold'/'promote' 骨架重放曾留幽灵块 + assertInvariants 永久抛错
+    if (ev && ev.degraded === 'unserializable-event') { this._degrade('unserializable-event'); return; }
     if (ev.k === 'msg') {
-      // 复审 R11（片A ①）：append 骨架降级事件（序列化+消毒双失败）不物化为 active
-      // 假消息（无 content/tok=0 会污染水位与 getActiveMessages）
-      if (ev.degraded === 'unserializable-event') { this._degrade('unserializable-event'); return; }
       if (!this.messages.has(ev.id)) this.messages.set(ev.id, { ev, status: 'active' });
     } else if (ev.k === 'mut') {
       const m = this.messages.get(ev.id);
@@ -83,7 +83,6 @@ export class Ledger {
         stubs: Array.isArray(ev.stubs) ? ev.stubs : (prev?.stubs ?? null), // v0.9.0-m5.8（根修⑥）：消息快照随块透传（引用复用事件数组——只读约定勿原地变异，防写穿 _compactionEvents 序列化副本，复审 F7）
         children: prev?.children, promotedInto: prev?.promotedInto, // R13-P3-3：混合态旧卷 fold 重放不抹 promote 层级（字段级合并补全两轴）
       };
-      this.blocks.set(ev.block, block);
       const foldedNow = []; // 复审 R11（片A P2）：本 fold 实际折叠的成员（ids 物化或区间扫描标记）
       if (Array.isArray(ev.ids)) {
         // 精确集合折叠：不依赖 id 排序
@@ -106,11 +105,25 @@ export class Ledger {
               if (Number.isFinite(snap.seq)) stub.seq = snap.seq;
             }
             this.messages.set(id, { ev: stub, status: 'folded', blockId: ev.block });
-          } else if (m.status === 'active') { m.status = 'folded'; m.blockId = ev.block; }
-          foldedNow.push(id);
+            foldedNow.push(id);
+          } else if (m.status === 'active') {
+            m.status = 'folded';
+            m.blockId = ev.block;
+            foldedNow.push(id);
+          } else if (m.status === 'folded' && m.blockId === ev.block) {
+            // 复审 R11 修正：同块重放幂等（B-P2-3 混合态 0000+旧卷的固有意义）——
+            // 不 degrade，成员照常入并集
+            foldedNow.push(id);
+          } else {
+            // 复审 R11（微审片1 ②）：已 evicted/已属他块 folded 的 id 不入并集——
+            // 与消息 blockId/status 保持一致，且可见化（mut-on-nonactive 同族）
+            this._degrade('fold-id-nonactive');
+          }
         }
       } else {
         // 旧语义：id 字典序区间（仅当 id 排序与时间序一致时才安全）
+        // 复审 R11（微审片1 ①）：range 解构在 blocks.set 之前——缺 range 的损坏事件
+        // 抛错降级时不再残留无成员幽灵 block
         const [start, end] = ev.range;
         for (const [id, m] of this.messages) {
           if (id >= start && id <= end && m.status === 'active') {
@@ -128,6 +141,7 @@ export class Ledger {
         const merged = [...new Set([...(Array.isArray(prev?.ids) ? prev.ids : []), ...foldedNow])];
         if (merged.length > 0) block.ids = merged;
       }
+      this.blocks.set(ev.block, block); // R11（微审片1 ①）：注册移到分支后——坏事件降级不残留幽灵 block
     } else if (ev.k === 'evict') {
       // v0.9.0-m5.2：同 fold——未知 id 物化 evicted stub（压缩流 evict 事件重放自足）
       for (const id of ev.ids) {

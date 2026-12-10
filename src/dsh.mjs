@@ -1135,8 +1135,9 @@ export function apply(ctx, config = {}) {
     if (low.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
     if (low.includes('context length') || low.includes('maximum context')
       || low.includes('prompt too long') || low.includes('exceeds the context window')
-      || low.includes('input is too long')
-      || (low.includes('too long') && (low.includes('token') || low.includes('context')))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
+      || low.includes('input is too long') || low.includes('maximum number of tokens')
+      || (low.includes('too long') && (low.includes('token') || low.includes('context') || low.includes('prompt'))
+        && !low.includes('deadline'))) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
     if (low.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
     if (low.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
     if (low.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }

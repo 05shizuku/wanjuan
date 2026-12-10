@@ -11,7 +11,7 @@ const CLS_KEYS = ['text', 'tool', 'sys', 'dev', 'history_sys', 'history_dev'];
 
 export class Estimator {
   constructor({ models = {}, onWarn } = {}) {
-    this.models = models;
+    this.models = models ?? {}; // 复审 R11（片C P2-1）：显式 null 穿透默认参数（装配侧已同修）
     this.onWarn = onWarn ?? (() => {});
     this.calib = new Map();
     this.degraded = [];
@@ -62,9 +62,14 @@ export class Estimator {
         this._warn(`模型条目非法（${provider}/${model}）: window=${info.window} output=${info.output} khatPrior=${info.khatPrior}——非法字段按兜底值降级`);
       }
       this._degrade('bad-model-entry');
+      // 复审 R11（片C P3-2）：兜底后交叉复检——(a) window 兜底 128K 而合法 output>128K；
+      // (b) window 合法 <8192 而 output 兜底 8192——交叉组合 fits 预算恒负（fail-open）
+      let winFinal = okWin ? info.window : UNKNOWN_WINDOW;
+      let outFinal = (okOut && okRel) ? info.output : UNKNOWN_OUTPUT;
+      if (outFinal >= winFinal) outFinal = Math.max(1, Math.floor(winFinal * 0.1));
       return {
-        window: okWin ? info.window : UNKNOWN_WINDOW,
-        output: (okOut && okRel) ? info.output : UNKNOWN_OUTPUT,
+        window: winFinal,
+        output: outFinal,
         khatPrior: okPrior ? info.khatPrior : 1.0,
       };
     }
@@ -255,7 +260,8 @@ export class Estimator {
     const r = this.estimate(request, { provider, model });
     // 复审 R11（片C2 ④）：NaN 与负值同款防护（NaN<0 为 false 曾穿透 → fits 恒 false 零 degrade）
     if (!Number.isFinite(nudgeReserve) || nudgeReserve < 0) {
-      this._warn(`nudgeReserve 非法: ${nudgeReserve}`);
+      // 复审 R11（片C P3-3）：warn 节流对齐同文件范式（fits 每轮复调防刷屏）
+      if (!this._badReserveWarned) { this._badReserveWarned = true; this._warn(`nudgeReserve 非法: ${nudgeReserve}`); }
       this._degrade('bad-nudge-reserve');
       nudgeReserve = 0;
     }

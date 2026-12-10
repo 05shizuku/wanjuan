@@ -53,9 +53,11 @@ export function createWanjuan({
 } = {}) {
   if (!dir) throw new Error('createWanjuan: dir 必填');
 
-  const store = new Store({ dir, segBytes, readOnly });
+  // 复审 R11（片C ⑥）：Store 支持却未传 onWarn——透传补全（store 落盘失败 warn 不再仅 console）
+  const store = new Store({ dir, segBytes, readOnly, onWarn });
   const ledger = new Ledger({ store, compactionThreshold });
-  const estimator = new Estimator({ models, onWarn });
+  // 复审 R11（片C P2-1）：显式 models:null 穿透两层默认参数（?? 恰好兜住 null）
+  const estimator = new Estimator({ models: models ?? DEFAULT_MODELS, onWarn });
   // 复审 R7（片3a P3）：只读契约在装配层闭合——此前 k̂ 校准不落盘依赖 dsh.mjs:252
   // 调用方补设，绕过 dsh 直接装配时只读落盘契约会被破坏
   if (readOnly) estimator.readOnly = true;

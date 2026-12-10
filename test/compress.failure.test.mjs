@@ -96,6 +96,25 @@ test('restore.decompress：块不存在时报错', () => {
   } finally { cleanup(); }
 });
 
+// ===== v0.10.2 复审 R11（片D P1-1）：context 递归字符串守卫 =====
+
+test('restore context 递归：子块幂等提示字符串不再 spread 污染消息流（R11 片D P1-1）', () => {
+  const { ledger, compressor, restorer, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', tok: 10, content: 'a' });
+    ledger.recordMsg({ id: 'm2', tok: 10, content: 'b' });
+    compressor.compress({ ids: ['m1'], summary: '块1' }); // b1
+    compressor.compress({ ids: ['m2'], summary: '块2' }); // b2
+    ledger.recordPromote({ parent: 'b3', children: ['b1', 'b2'], srcTok: 20, sumTok: 5, tier: 2 });
+    ledger.recordPromote({ parent: 'b1', children: ['b2'], srcTok: 10, sumTok: 3, tier: 2 }); // b1 成为父块
+    ledger.recordUnfold({ block: 'b2', why: 'repair' }); // b1 的 children 全 gone
+    // 旧代码：decompress('b3') → decompress('b1') 返回幂等提示字符串 → spread 单字符直达模型
+    const out = restorer.decompress('b3', 'context');
+    assert.ok(Array.isArray(out), '返回数组');
+    assert.ok(out.every((m) => m && typeof m === 'object'), '不含字符串垃圾');
+  } finally { cleanup(); }
+});
+
 test('restore.decompress：孤儿块（meta 有但 raw 无）报错', () => {
   const { ledger, compressor, restorer, blocks, cleanup } = fresh();
   try {
