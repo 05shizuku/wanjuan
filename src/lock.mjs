@@ -163,15 +163,17 @@ export class LockManager {
       this.reason = '';
       this._hookExit();
       return this;
-    } catch {
+    } catch (finalErr) {
       // R10（片C P2-1）：终审写失败（磁盘满/IO 错）自清理 0 字节空锁——不留地雷
       //（他实例 10s 内启动会误判 unreadable 只读）
       try { if (finalCreated) unlinkSync(this.path); } catch {}
-      /* 终审仍失败（真竞争/IO）：维持 contention 只读 */
+      // 复审 R15（G1 P3）：捕获错误对象——reason/warn 携带真实原因（与主路径
+      // 'lock-create-failed: <msg>' 同族口径），磁盘满类故障不再被误导为双实例竞争
+      this.reason = `lock-create-failed: ${finalErr?.message ?? finalErr}`;
     }
     this.readOnly = true;
-    this.reason = 'lock-contention-unresolved';
-    try { this.onWarn('[wanjuan] 根锁竞争未解决——本实例降级只读'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
+    if (!this.reason) this.reason = 'lock-contention-unresolved';
+    try { this.onWarn(`[wanjuan] 根锁获取失败（${this.reason}）——本实例降级只读`); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
     return this;
   }
 
