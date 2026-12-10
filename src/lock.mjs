@@ -69,7 +69,7 @@ export class LockManager {
             this.readOnly = true;
             this.holder = (cur && typeof cur.pid === 'number') ? cur : null;
             this.reason = 'held-by-live-process';
-            this.onWarn('[wanjuan] 根锁在创建窗口被其他实例接管——本实例降级只读');
+            try { this.onWarn('[wanjuan] 根锁在创建窗口被其他实例接管——本实例降级只读'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
             return this;
           }
         } catch { /* 回读失败不猜测：以本实例写入为准 */ }
@@ -86,7 +86,7 @@ export class LockManager {
           // v0.9.0-m5.9（复审 R-P3-8）：目录创建失败时 reason 指向根因（父路径可能是文件/无权限）
           const hint = dirReady ? '' : '（数据目录创建失败——父路径可能是文件或无权限）';
           this.reason = `lock-create-failed: ${e?.message ?? e}${hint}`;
-          this.onWarn(`[wanjuan] 根锁创建失败（${this.reason}）——进入只读`);
+          try { this.onWarn(`[wanjuan] 根锁创建失败（${this.reason}）——进入只读`); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
           return this;
         }
       }
@@ -113,20 +113,20 @@ export class LockManager {
         }
         if (staleZero) {
           try { unlinkSync(this.path); } catch {}
-          this.onWarn('[wanjuan] 发现陈旧空锁（0 字节超 10s，create 后崩溃遗留）——已清理重试');
+          try { this.onWarn('[wanjuan] 发现陈旧空锁（0 字节超 10s，create 后崩溃遗留）——已清理重试'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
           _sleep(30);
           continue;
         }
         this.readOnly = true;
         this.reason = 'lock-unreadable';
-        this.onWarn('[wanjuan] 根锁存在但无法读取（疑似半截写入）——无法确认持有者死亡，宁可只读');
+        try { this.onWarn('[wanjuan] 根锁存在但无法读取（疑似半截写入）——无法确认持有者死亡，宁可只读'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
         return this;
       }
       if (holder && this._pidAlive(holder.pid)) {
         this.readOnly = true;
         this.holder = holder;
         this.reason = 'held-by-live-process';
-        this.onWarn(`[wanjuan] 根目录锁被进程 ${holder.pid} 持有（boot ${holder.boot || '?'}，约 ${Math.round((Date.now() - (holder.at || Date.now())) / 60000)} 分钟前获取）——本实例降级只读`);
+        try { this.onWarn(`[wanjuan] 根目录锁被进程 ${holder.pid} 持有（boot ${holder.boot || '?'}，约 ${Math.round((Date.now() - (holder.at || Date.now())) / 60000)} 分钟前获取）——本实例降级只读`); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
         return this;
       }
       // 持有者已死（pid 不存在）或锁内容是垃圾：删除后重试独占创建
@@ -154,7 +154,7 @@ export class LockManager {
           this.readOnly = true;
           this.holder = (cur && typeof cur.pid === 'number') ? cur : null;
           this.reason = 'held-by-live-process';
-          this.onWarn('[wanjuan] 根锁在终审创建窗口被其他实例接管——本实例降级只读');
+          try { this.onWarn('[wanjuan] 根锁在终审创建窗口被其他实例接管——本实例降级只读'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
           return this;
         }
       } catch { /* 回读失败不猜测：以本实例写入为准 */ }
@@ -171,7 +171,7 @@ export class LockManager {
     }
     this.readOnly = true;
     this.reason = 'lock-contention-unresolved';
-    this.onWarn('[wanjuan] 根锁竞争未解决——本实例降级只读');
+    try { this.onWarn('[wanjuan] 根锁竞争未解决——本实例降级只读'); } catch {} // 复审 R14（F2 P3）：onWarn 抛错不中断锁流程
     return this;
   }
 

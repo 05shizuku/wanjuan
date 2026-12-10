@@ -187,7 +187,17 @@ export class Store {
     for (const f of files) {
       // v0.9.0-m5.6（复审 B-P2-4）：剥 BOM——带 BOM 的卷（记事本/Out-File 改写过）首行
       // JSON.parse 必抛，首行事件会被静默丢弃（append-only 下无处恢复）。
-      const text = readFileSync(join(this.dir, f), 'utf8').replace(/^\uFEFF/, '');
+      // 复审 R14（F1 P3）：段级 try——同数据根第二实例 replay 期间，写方实例跨阈值
+      // compact 归档 renameSync 移走段文件（秒级窗口）时 ENOENT 不再穿透 Ledger 构造
+      // 致第二实例全会话装载失败（与「坏行跳过不拖垮账本」宽容族对齐）
+      let text;
+      try {
+        text = readFileSync(join(this.dir, f), 'utf8').replace(/^\uFEFF/, '');
+      } catch (e) {
+        if (e?.code === 'ENOENT') continue; // 段已被并发归档移走——正常竞态，跳过
+        this.degraded.push({ file: f, line: 0, reason: `read-error:${e?.code ?? e?.message ?? e}` });
+        continue;
+      }
       const lines = text.split('\n');
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
