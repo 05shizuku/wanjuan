@@ -3180,3 +3180,76 @@ test('v0.10.2 P3-4：compaction 服务缺失时 emergency 折叠块收敛为 fai
     assert.ok(statuses.every((s) => s !== 'pending'), '不得残留永恒 pending');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ===== v0.10.2 复审 R6/R8 补钉（第六轮片E 漏钉扫描） =====
+
+test('v0.10.2 R10：解锁重试撞终态错误按终态分类（不再僵尸 pending 绕过冷却）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    let calls = 0;
+    ctx.compaction = { compactRegion: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('compactRegion: compaction lock is already active');
+      throw new Error('context length exceeded: 200000 tokens required, maximum context 128000');
+    } };
+    apply(ctx, { dir, shadowMode: false });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 1, time: 1000,
+      data: { id: 'u1', role: 'user', content: 'hi', tok: 10 } });
+    // fake session：busyLockRepair 可发现 20 分钟前的遗留 compaction/start 并补偿成功
+    ctx._wj._hostSessions.set('s1', {
+      seq: 5,
+      eventAt: (q) => (q === 4 ? { type: 'compaction/start', seq: 4, time: Date.now() - 20 * 60 * 1000, data: {} } : { type: 'user/message', seq: q, data: {} }),
+      append: () => {},
+      surface: { nodes: [1] },
+    });
+    ctx._wj._repairWaitMs = 1; // v0.6.32：等待可注入
+    await ctx._wj._toolCompress({ ids: ['u1'], summary: '重试分类钉' });
+    assert.equal(calls, 2, '首次撞锁 + 解锁后重试');
+    const st = ctx._wj.getOrCreate('s1').bridgeStatus.b1;
+    assert.equal(st.status, 'skip', `重试撞超窗口应落终态 skip（实际 ${st.status}）：${JSON.stringify(st)}`);
+    assert.ok(st.error.includes('超窗口'), 'error 应带真实终态原因');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.10.2 R6：wj_unfold 影子模式闸门（写类工具全停声明面）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, registered, eventHandlers } = freshCtx(dir);
+    apply(ctx, { dir, shadowMode: true });
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 1, time: 1000,
+      data: { id: 'u1', role: 'user', content: 'hi', tok: 10 } });
+    // 影子模式只禁自动折叠与写类工具，账本手动记账可用——先造一个折叠块
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    wj.compressor.compress({ ids: ['u1'], summary: '影子测试块', srcTok: 10, sumTok: 3, tier: 1 });
+    assert.equal(wj.ledger.messages.get('u1').status, 'folded', '前置：消息已折叠');
+    const unfold = registered.find((d) => d.name === 'wj_unfold');
+    const out = await unfold.handler({ blockId: 'b1' });
+    const text = out.content?.[0]?.text ?? String(out);
+    assert.ok(text.includes('影子模式'), `影子模式应拒绝 wj_unfold：${text}`);
+    assert.equal(wj.ledger.messages.get('u1').status, 'folded', '账本不得被 unfold（只记账不折叠承诺）');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('v0.10.2 R6：_autoReconcile 会话快照——sidOverride 限流键与补桥恒归发起会话', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
+  try {
+    const { ctx, registered } = freshCtx(dir);
+    let calls = 0;
+    ctx.compaction = { compactRegion: async () => { calls += 1; return { ok: true }; } };
+    apply(ctx, { dir, shadowMode: false });
+    // A 会话折一块（seq 锚 1）
+    ctx._wj._currentSessionId = 'sA';
+    const wjA = ctx._wj.getOrCreate('sA').wj;
+    for (let i = 1; i <= 3; i++) wjA.ledger.recordMsg({ id: `m${i}`, at: i, tok: 10, seq: i });
+    wjA.compressor.compress({ ids: ['m1'], summary: '块A', srcTok: 10, sumTok: 3, tier: 1, seqSpan: [1, 1] });
+    // 模拟 foldBridge 链 settle 后会话已切到 B：显式传发起会话快照
+    ctx._wj._currentSessionId = 'sB';
+    ctx._wj._lastHostSession = { surface: { nodes: [1] }, eventAt: (q) => ({ type: 'user/message', seq: q, data: {} }) };
+    await ctx._wj._autoReconcile('sA');
+    assert.ok((ctx._wj._lastAutoReconcileMap.get('sA') ?? 0) > 0, '限流键应归发起会话 sA');
+    assert.equal(ctx._wj._lastAutoReconcileMap.get('sB'), undefined, '不得占用 B 的限流额度');
+    assert.equal(calls, 1, 'A 的块应得到补桥（不因会话切走而丢失）');
+    assert.equal(ctx._wj.getOrCreate('sA').bridgeStatus.b1?.status, 'ok', '桥接状态应写进 A 的会话记录');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

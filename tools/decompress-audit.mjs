@@ -42,7 +42,10 @@ function analyzeSession(sdir) {
     let prevAt = null, nextAt = null;
     for (let j = i - 1; j >= 0; j--) if (events[j].k === 'msg') { prevAt = events[j].at; break; }
     for (let j = i + 1; j < events.length; j++) if (events[j].k === 'msg') { nextAt = events[j].at; break; }
-    unfolds.push({ block: events[i].block, why: events[i].why, approxAt: nextAt ?? prevAt });
+    // 复审 R10（片D ②）：isFinite 守卫——坏事件 at 为非数字真值时 new Date().toISOString()
+    // 抛 RangeError 崩全脚本（L87 注释自称已对齐，实为缺口）
+    const rawAt = nextAt ?? prevAt;
+    unfolds.push({ block: events[i].block, why: events[i].why, approxAt: Number.isFinite(rawAt) ? rawAt : null });
   }
 
   const reqPath = join(sdir, 'requests.jsonl');

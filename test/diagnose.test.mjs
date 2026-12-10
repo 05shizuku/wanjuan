@@ -1,7 +1,7 @@
 // test/diagnose.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Diagnoser, classifyMiss } from '../src/diagnose.mjs';
@@ -21,6 +21,19 @@ test('classifyMiss：有 usage 但无 cached → unattributed', () => {
 
 test('classifyMiss：missTok=0 → new', () => {
   assert.equal(classifyMiss({ usage: { input_tokens: 100, cached: 100 }, est: {} }), 'new');
+});
+
+test('readAll：可解析非对象行按坏行计，summarize 无 NaN 污染（R10 片D ①）', () => {
+  const { dir, d, cleanup } = fresh();
+  try {
+    appendFileSync(join(dir, 'requests.jsonl'),
+      '{"input":1000,"cached":800,"missTok":200,"missKind":"new"}\n42\n"str"\n[1,2]\n', 'utf8');
+    const rs = d.readAll();
+    assert.equal(rs.length, 1, '标量/数组行不入集（对象类型守卫）');
+    const s = d.summarize();
+    assert.ok(Number.isFinite(s.hitRate), `命中率有限（无 NaN 污染）：${s.hitRate}`);
+    assert.equal(s.total, 1);
+  } finally { cleanup(); }
 });
 
 test('classifyMiss：时钟回拨（nowT < recentFoldAt）不误标 compress-repay（R5 P3-4）', () => {

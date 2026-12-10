@@ -109,7 +109,13 @@ export class Diagnoser {
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       // v0.7.6 P1(C1/C2)：坏行跳过而非抛错——旧语义下一条坏行永久毒化 provider/model 探测。
-      try { out.push(JSON.parse(line)); } catch { bad++; }
+      // 复审 R10（片D ①）：对象类型守卫（lastRecord 同款）——可解析标量/数组行会让
+      // summarize 累加 undefined → 命中率/byOwner 全 NaN 污染月报
+      try {
+        const o = JSON.parse(line);
+        if (o && typeof o === 'object' && !Array.isArray(o)) out.push(o);
+        else bad++;
+      } catch { bad++; }
     }
     if (bad > 0) console.warn(`[wanjuan/diagnose] requests.jsonl 有 ${bad} 行损坏，已跳过`);
     return out;

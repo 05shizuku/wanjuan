@@ -205,6 +205,10 @@ export class Ledger {
   }
 
   recordFold({ block, ids, range, srcTok, sumTok, tier, rawRef, note, atRange, seqSpan, stubs }) {
+    // 复审 R9（片A P3-2）：block 参数类型校验——undefined/非字符串直通会让盘上 fold
+    // 事件丢 block 键（JSON.stringify 丢 undefined）→ 重放 blocks.set(undefined)，
+    // 与 recordUnfold/recordEvict/recordPromote 的 B-P2-1 前置校验族对齐
+    if (typeof block !== 'string' || !block) throw new InvariantError('归属唯一', `fold 的 block 非法（须为非空字符串）：${String(block)}`);
     if (!rawRef) throw new InvariantError('原文可达', `fold ${block} 缺少 rawRef`);
     if (this.pendingCompress !== null && this.pendingCompress !== block) {
       throw new InvariantError('并发唯一', `已有未决 compress ${this.pendingCompress}`);
@@ -416,7 +420,7 @@ export class Ledger {
   getLeafBlocks() { return [...this.blocks.values()].filter((b) => !b.promotedInto); }
 
   assertInvariants() {
-    const activeTok = this.getActiveMessages().reduce((s, m) => s + (m.tok ?? 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：stub 无 tok，防 NaN
+    const activeTok = this.getActiveMessages().reduce((s, m) => s + (Number.isFinite(m.tok) ? m.tok : 0), 0); // v0.9.0-m5.6（复审 A-P2-4）：stub 无 tok 记 0；复审 R9（片A P3-3）：与 leafTok 同款 Number.isFinite 硬化（手写账本字符串/NaN tok 不再污染 totalTok）
     // v0.10.2 复审：块级 srcTok 同款防御——旧卷/手写账本的 fold 事件缺 srcTok（undefined）时，
     // reduce 一旦混入即 NaN，activeTok+leafTok=NaN 把整个不变式报告污染成 NaN；
     // 复审 R2 硬化：Number.isFinite 连 NaN/字符串一并拦截（?? 0 只防 undefined/null）

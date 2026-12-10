@@ -97,6 +97,15 @@ export class NudgeManager {
     for (const c of candidates) this.rangeStates.delete(this._key(c.range));
   }
 
+  // 复审 R9（片C P3）：折叠成功后清理降频状态中「起点已被折叠」的旧键——_key 只按
+  // 起点，fold 后旧 key 永不可达且无清理（:76 注释所称「重置」从未落地）；宿主 id
+  // 复用时旧状态会误伤新候选的降频生命周期
+  pruneFolded(foldedIdSet) {
+    for (const k of [...this.rangeStates.keys()]) {
+      if (foldedIdSet.has(k)) this.rangeStates.delete(k);
+    }
+  }
+
   shouldNudge(range, currentTurn) {
     const k = this._key(range);
     const state = this.rangeStates.get(k);

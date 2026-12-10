@@ -48,6 +48,22 @@ test('readRaw：缺失报错 loud', () => {
   } finally { cleanup(); }
 });
 
+// ===== v0.10.2 复审 R5（片3b P3-3）：盘根部署 prefix 规整 =====
+
+test('readRaw：盘根部署通过越界防护（尾分隔符归一，R5 P3-3）', () => {
+  // 旧实现 resolve('E:\')+'\\' 得 'E:\\'（双反斜杠），startsWith 恒 false——
+  // 盘根部署下全部合法 rawRef 被误报 BAD_RAW_REF（功能瘫痪级）
+  const root = process.platform === 'win32' ? 'E:\\' : '/';
+  const bm = new BlocksManager({ store: { dir: root } });
+  try {
+    bm.readRaw('b1', 'block.b1.raw.jsonl');
+    assert.fail('应抛 RAW_MISSING（防护通过、文件不存在）');
+  } catch (e) {
+    assert.ok(e instanceof BlockError, '应为 BlockError');
+    assert.equal(e.code, 'RAW_MISSING', `盘根合法引用应通过越界防护进入存在性检查（实际 ${e.code}）`);
+  }
+});
+
 test('deleteRaw：删除后读取报错', () => {
   const { bm, cleanup } = fresh();
   try {

@@ -113,10 +113,13 @@ for (const { label, f } of reqFiles) {
     }
     if (rs.length === 0) continue;
     const last = rs[rs.length - 1];
-    const book = (last.estBy || 0) + (last.baseline || 0);
-    const err = last.input > 0 ? (((book - last.input) / last.input) * 100).toFixed(1) : '?';
+    // 复审 R10（片D ③）：isFinite 硬化——字符串字段拼接致 err=NaN 仍落 ✓ 分支、
+    // khat 缺失打 NaN（daily-snapshot.mjs:151 同款已修，此处对齐）
+    const book = (Number.isFinite(last.estBy) ? last.estBy : 0) + (Number.isFinite(last.baseline) ? last.baseline : 0);
+    const err = last.input > 0 && Number.isFinite(book) ? (((book - last.input) / last.input) * 100).toFixed(1) : '?';
     const flag = err === '?' ? ' ?' : Math.abs(Number(err)) > 10 ? ' ⚠️' : ' ✓'; // v0.9.0-m5.6（复审 C-P3-16）：无样本不再标 ✓
-    console.log(`[${label}] input=${last.input} 账面=${book} 误差 ${err}%${flag} (k̂=${Number(last.khat).toFixed(2)})`);
+    const khatStr = Number.isFinite(Number(last.khat)) ? Number(last.khat).toFixed(2) : '?';
+    console.log(`[${label}] input=${Number.isFinite(last.input) ? last.input : '?'} 账面=${Number.isFinite(book) ? book : '?'} 误差 ${err}%${flag} (k̂=${khatStr})`);
   } catch (e) {
     console.log(`[${label}] 读取失败: ${e.message}`);
   }

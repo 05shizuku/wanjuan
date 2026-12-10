@@ -59,6 +59,20 @@ export class LockManager {
         this.acquired = true;
         this.readOnly = false;
         this.reason = '';
+        // 复审 R9（片C P3）：acquire 后回读 token 复核——stale 判定与 unlink 之间他实例
+        // 可能已 wx 创建新锁而被本实例 unlink 误删（μs 窗，双重启相遇），对方实例
+        // 回读发现令牌非己即降级只读，双写者窗口闭合一侧
+        try {
+          const cur = JSON.parse(readFileSync(this.path, 'utf8'));
+          if (cur?.token !== this.ownerToken) {
+            this.acquired = false;
+            this.readOnly = true;
+            this.holder = (cur && typeof cur.pid === 'number') ? cur : null;
+            this.reason = 'held-by-live-process';
+            this.onWarn('[wanjuan] 根锁在创建窗口被其他实例接管——本实例降级只读');
+            return this;
+          }
+        } catch { /* 回读失败不猜测：以本实例写入为准 */ }
         this._hookExit();
         return this;
       } catch (e) {
@@ -91,7 +105,12 @@ export class LockManager {
         try {
           const st = statSync(this.path);
           staleZero = st.size === 0 && Date.now() - st.mtimeMs > 10_000;
-        } catch { staleZero = false; }
+        } catch (e) {
+          // 复审 R9（片C P3）：锁恰被并发清走（statSync ENOENT）——按 missing 回外层
+          // 重试 wx，不再误标 lock-unreadable（结局同只读但 reason 失真误导排障）
+          if (e && e.code === 'ENOENT') { _sleep(30); continue; }
+          staleZero = false;
+        }
         if (staleZero) {
           try { unlinkSync(this.path); } catch {}
           this.onWarn('[wanjuan] 发现陈旧空锁（0 字节超 10s，create 后崩溃遗留）——已清理重试');
@@ -115,6 +134,20 @@ export class LockManager {
       try { unlinkSync(this.path); } catch {}
       _sleep(30);
     }
+    // 复审 R9（片C P2）：竞争预算耗尽后终审一次 wx——missing/staleZero 自愈路径落在
+    // 末轮 attempt 时锁已确认不存在（或障碍已自清），此刻独占创建必能成功；
+    // 对端快速启停的 EEXIST→missing 连击不再造成无谓永久只读（reason 也不再失真）
+    try {
+      const fd = openSync(this.path, 'wx');
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, boot: this.bootId, at: Date.now(), token: this.ownerToken }));
+      } finally { closeSync(fd); }
+      this.acquired = true;
+      this.readOnly = false;
+      this.reason = '';
+      this._hookExit();
+      return this;
+    } catch { /* 终审仍失败（真竞争）：维持 contention 只读 */ }
     this.readOnly = true;
     this.reason = 'lock-contention-unresolved';
     this.onWarn('[wanjuan] 根锁竞争未解决——本实例降级只读');

@@ -22,7 +22,8 @@ rows.slice(0, 5).forEach((r, i) => console.log(fmt(i, r)));
 
 console.log('--- 后 5 条 ---');
 const n = rows.length;
-rows.slice(-5).forEach((r, i) => console.log(fmt(n - 5 + i, r)));
+const start = Math.max(0, n - 5); // 复审 R10（片D ④）：记录<5 时负索引标签错位
+rows.slice(-5).forEach((r, i) => console.log(fmt(start + i, r)));
 
 // 中间抽样：每 10% 一条
 console.log('--- 中间抽样（每 ~10%）---');

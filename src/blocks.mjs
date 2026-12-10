@@ -26,6 +26,9 @@ export class BlocksManager {
 
   // P1 修复：writeFileSync + fsync + close + rename，保证 rename 时内容已落盘
   writeRaw(blockId, messages) {
+    // 复审 R9（片A P3-4）：只读守卫——raw 与 append 同为持久化写入，readOnly 实例
+    // 的写透窗口闭合（raw 落盘后 recordFold 因 append 抛错再删的半途态不再发生）
+    if (this.store.readOnly) throw new BlockError('READ_ONLY', '只读实例拒绝写入块原文（根目录锁被其他进程持有）');
     const path = this._rawPath(blockId);
     const tmp = path + '.tmp';
     const lines = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';

@@ -58,10 +58,22 @@ function _estimateString(s) {
   let weighted = 0, other = 0;
   for (let i = 0; i < s.length; i++) {
     const code = s.charCodeAt(i);
+    // 复审 R9（片C P3）：代理对优先判定——CJK 扩展B+（U+20000-U+3FFFF，生僻汉字）
+    // 拆成两个 other（0.5）系统性低估（偏晚折叠危险方向），升权 1.2；
+    // 其余 astral（emoji 等）维持双 other 保守计数（偏大方向安全）
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        const cp = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+        if (cp >= 0x20000 && cp <= 0x3FFFF) { weighted += 1.2; i++; continue; }
+        other += 2; i++; continue;
+      }
+    }
     if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf) ||
         (code >= 0x3000 && code <= 0x303f) || (code >= 0xff00 && code <= 0xffef)) weighted += 1.2; // 汉字/扩展A/CJK标点/全角
     else if (code >= 0x3040 && code <= 0x30ff) weighted += 1.2; // 假名
     else if (code >= 0xac00 && code <= 0xd7af) weighted += 2.0; // 谚文
+    else if (code >= 0xf900 && code <= 0xfaff) weighted += 1.2; // 复审 R9：兼容表意文字（原按 0.25 低估）
     else other++;
   }
   return Math.max(1, Math.ceil(weighted + other * 0.25));

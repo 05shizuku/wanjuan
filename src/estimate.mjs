@@ -152,7 +152,10 @@ export class Estimator {
           if (src) for (const [k, v] of Object.entries(src)) obj.records[k] = v;
         } catch {}
         for (const [k, v] of this.calib) obj.records[k] = v;
-        const tpath = this.calibFile + '.tmp';
+        // 复审 R9（片A P2-1）：tmp 名唯一化——对齐 store.writeBlock 范式
+        //（Date.now-pid-rand）。固定名在多写者（防御纵深：根锁理论上挡住跨进程，
+        // 同进程同步串行无竞态）下互相截断同一名，撕裂落盘整表回先验
+        const tpath = `${this.calibFile}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
         writeFileSync(tpath, JSON.stringify(obj), 'utf8');
         renameSync(tpath, this.calibFile);
       } catch {}

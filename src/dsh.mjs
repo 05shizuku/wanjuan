@@ -354,6 +354,7 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
         // R15-P2-3：只清命中的候选——旧语义 any-hit 清全部候选，模型只折了一个候选时，
         // 其余候选的 3-strike reject 状态被旁路洗白（降频生命周期漏气，越折越爱提）
         const hitCandidates = pending.candidates.filter((c) => foldedIds.has(c.range?.[0]) || foldedIds.has(c.range?.[1]));
+        wj.nudge.pruneFolded(foldedIds); // 复审 R9（片C P3）：起点已被折叠的旧降频键不可达，折叠即清理
         if (hitCandidates.length > 0) {
           wj.nudge.recordAcceptCandidates(hitCandidates);
           this.pushLog('log', `[nudge] 接受：折叠覆盖 ${hitCandidates.length}/${pending.candidates.length} 个候选，已按命中候选清账`);
@@ -1081,6 +1082,16 @@ export function apply(ctx, config = {}) {
       };
       plugin.busyLockRepair = busyLockRepair; // 暴露供测试直呼（v0.6.32 刀一）
 
+  // 复审 R10（片B P2）：桥接错误统一分类——终态（skip/failed）与挂起（pending）单点化，
+  // 主 catch 与解锁重试 catch 共用，重试撞终态不再被无条件 pending 绕过 30min 冷却
+  const classifyBridgeError = (sid, blockId, msg) => {
+    if (msg.includes('not found in surface')) { markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐'); return; }
+    if (msg.includes('context length') || msg.includes('maximum context') || msg.includes('too long')) { markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); return; } // v0.7.3 超窗口降级
+    if (msg.includes('no open turn')) { markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); return; } // v0.6.32 刀二
+    if (msg.includes('summary is not smaller')) { markBridge(sid, blockId, 'skip', msg); return; }
+    if (msg.includes('not a balanced boundary')) { markBridge(sid, blockId, 'skip', msg); return; }
+    markBridge(sid, blockId, 'failed', msg);
+  };
   const tryHostCompaction = (session, startSeq, endSeq, blockId, sid) => {
     try {
       // inject 已声明 'compaction'，正常走属性访问；万一访问控制仍拦截，退回契约可选路径 ctx.get
@@ -1299,6 +1310,17 @@ export function apply(ctx, config = {}) {
                 } catch (retryErr) {
                   clearTimeout(retryTimer);
                   msg = String(retryErr?.message ?? retryErr);
+                  // 复审 R10（片B P2）：解锁重试失败不再无条件挂起 pending——撞终态错误
+                  //（超窗口/区间不在表面/摘要不缩）按终态分类落账（不再 3 分钟僵尸循环
+                  // 重烧宿主 LLM、绕过 failed 30min 冷却）；再撞锁仍挂起
+                  if (msg.includes('compaction lock is already active') || msg.includes('already in progress')) {
+                    markBridge(sid, blockId, 'pending', 'deferred: 宿主压缩在途/锁未清，等下一轮补桥重试');
+                    plugin.pushLog('log', `M3.5：解锁重试再撞锁（${msg.slice(0, 80)}），挂起重试`);
+                    return;
+                  }
+                  classifyBridgeError(sid, blockId, msg);
+                  plugin.pushLog('warn', `M3.5：解锁重试失败：${msg.slice(0, 120)}`);
+                  return;
                 }
               }
             }
@@ -1309,12 +1331,8 @@ export function apply(ctx, config = {}) {
           // v0.9.0-m5.6（复审 L1-5）：原「宽限窗内撞锁挂起」分支已删除——上方锁分支对同类
           // 消息必 return，此处原为不可达死代码；宽限窗语义由上方 pending 挂起路径承载。
           // v0.6.4 失败分类：终态不重试（自动补桥才不会每轮空耗一次 LLM 摘要）
-          if (msg.includes('not found in surface')) markBridge(sid, blockId, 'skip', '区间已不在宿主表面（早已压缩或锚点失效），视为对齐');
-          else if (msg.includes('context length') || msg.includes('maximum context') || msg.includes('too long')) markBridge(sid, blockId, 'skip', '区间过大宿主无法摘要（超窗口）——账本保持折叠，宿主侧由原生压缩接管'); // v0.7.3 超窗口降级
-          else if (msg.includes('no open turn')) markBridge(sid, blockId, 'pending', 'deferred: 当前回合未闭合，下一阈值重试'); // v0.6.32 刀二：前置拒绝挂起重试，不再终态停摆
-          else if (msg.includes('summary is not smaller')) markBridge(sid, blockId, 'skip', msg);
-          else if (msg.includes('not a balanced boundary')) markBridge(sid, blockId, 'skip', msg);
-          else markBridge(sid, blockId, 'failed', msg);
+          // 复审 R10（片B P2）：分类收编 classifyBridgeError 单点（重试路径共用）
+          classifyBridgeError(sid, blockId, msg);
           plugin.pushLog('warn', `M3.5：宿主压缩失败：${msg}`);
         })
         .finally(() => {
@@ -1375,7 +1393,8 @@ export function apply(ctx, config = {}) {
         srecEv._recoveryKicked = true;
         Promise.resolve().then(async () => {
           // M4.4 冷启动探针：此刻本进程尚无任何压缩在途，发现的未匹配 start 必为崩溃遗留，直接对账解锁
-          try { await busyLockRepair(a0); } catch {}
+          // 复审 R10（片B P3）：宽限窗判定补 sid 入参（与 1022 行契约一致，快照遗漏）
+          try { await busyLockRepair(a0, sessionId); } catch {}
           // v0.7.2 启动回溯入账：从宿主表面反向重建挂载前历史（幂等——recordMsg 按 id 去重）。
           // 账本从此覆盖全会话：nudge/强折的候选池包含真实最老消息，baseline 收缩至 system+tools。
           try {

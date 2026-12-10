@@ -128,8 +128,12 @@ export class Store {
         line = JSON.stringify(clean) + '\n';
       }
       // R8（收口 A 探针实证）：日志模板的属性求值同样走 _safeStr——ev 是 get-trap Proxy
-      // 时裸求值 ev?.k 会在兜底路径第二冒泡点抛出，与骨架同源闭环
-      this.onWarn(`事件 k=${_safeStr(() => ev?.k) ?? '?'}（id=${_safeStr(() => ev?.id) ?? '?'}）含不可序列化值（${_safeStr(() => e2?.message ?? e2)}），已消毒降级入账`);
+      // 时裸求值 ev?.k 会在兜底路径第二冒泡点抛出，与骨架同源闭环；
+      // R9（片A P3-1）：onWarn 自身也包 try/catch——自定义 onWarn 抛错时骨架事件已
+      // 构造但未写入，异常冒泡会打破「事件永不陪葬」承诺（第三冒泡点）
+      try {
+        this.onWarn(`事件 k=${_safeStr(() => ev?.k) ?? '?'}（id=${_safeStr(() => ev?.id) ?? '?'}）含不可序列化值（${_safeStr(() => e2?.message ?? e2)}），已消毒降级入账`);
+      } catch {}
     }
     this._rotateIfNeeded(Buffer.byteLength(line));
     // v0.6.14：崩溃半行隔离——强杀可能留下无换行符的半行 JSON，若直接追加，
@@ -219,6 +223,9 @@ export class Store {
   // 方式覆盖；裸写 snapshot.json 曾是故障清单盲区——删除优于预留）
 
   writeBlock(id, obj) {
+    // 复审 R9（片A P3-4）：只读守卫——readOnly 实例经 writeBlock 写透 meta 的窗口闭合
+    //（此前只挡 append/compact，绕过 dsh 直接装配时可经 compressor 写透）
+    if (this.readOnly) throw new Error('wanjuan: 只读实例拒绝写入块元数据（根目录锁被其他进程持有）');
     const text = JSON.stringify(obj);
     const bytes = Buffer.byteLength(text);
     if (bytes > this.blockMaxBytes) {
