@@ -56,6 +56,32 @@ function countImages(blocks, depth = 0) {
   return n;
 }
 
+// M6：可选的模型专用 tokenizer 适配器。默认不引入重量级依赖；
+// 宿主可注入同步计数函数（例如对应模型的官方 tokenizer 封装）。
+// 适配器失败、返回非法值或异步结果时，安全回退到既有启发式估算。
+const _modelTokenizers = new Map();
+const _tokenizerStats = { exact: 0, fallback: 0, errors: 0 };
+
+function _tokenizerKey(provider, model) {
+  return `${String(provider ?? '').trim()}/${String(model ?? '').trim()}`;
+}
+
+export function registerModelTokenizer(provider, model, countTokens) {
+  if (typeof countTokens !== 'function') throw new TypeError('countTokens 必须是同步函数');
+  const key = _tokenizerKey(provider, model);
+  if (key === '/') throw new TypeError('provider/model 不能为空');
+  _modelTokenizers.set(key, countTokens);
+  return () => _modelTokenizers.delete(key);
+}
+
+export function unregisterModelTokenizer(provider, model) {
+  return _modelTokenizers.delete(_tokenizerKey(provider, model));
+}
+
+export function getTokenizerDiagnostics() {
+  return { registered: _modelTokenizers.size, ..._tokenizerStats };
+}
+
 function _estimateString(s) {
   // v0.7.7 P1-6(D)：区间表扩展——韩文/假名/CJK 扩展A/全角标点原按 0.25 计，
   // 系统性低估 → 水位偏晚折叠（危险方向：偏早才安全）。
@@ -89,13 +115,29 @@ function _estimateString(s) {
  *   2. ContentBlock[]：拼接 text 与 tool-call 的 name+arguments 后估算
  *   3. 其他（null/undefined/空串）：返回 1（最小非零值）
  */
-export function estimateTok(content) {
-  if (typeof content === 'string' && content.length > 0) {
-    return _estimateString(content);
+export function estimateTok(content, { provider, model } = {}) {
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? extractText(content) : '';
+  const images = Array.isArray(content) ? countImages(content) : 0;
+  const fallback = () => {
+    _tokenizerStats.fallback++;
+    return Math.max(1, _estimateString(text) + images * 1100);
+  };
+  if (text.length > 0 && provider && model) {
+    const tokenizer = _modelTokenizers.get(_tokenizerKey(provider, model));
+    if (tokenizer) {
+      try {
+        const n = tokenizer(text);
+        if (Number.isSafeInteger(n) && n >= 0) {
+          _tokenizerStats.exact++;
+          // 图片 token 取决于模型、分辨率和宿主预处理，不能伪装成精确文本 tokenizer 结果。
+          return Math.max(1, n + images * 1100);
+        }
+        _tokenizerStats.errors++;
+      } catch {
+        _tokenizerStats.errors++;
+      }
+    }
   }
-  if (Array.isArray(content)) {
-    // v0.7.7 E1-P2-2：image 块按常量 1100 tok/张计入（多模态水位系统性低估的补口）
-    return _estimateString(extractText(content)) + countImages(content) * 1100;
-  }
-  return 1;
+  return fallback();
 }
+

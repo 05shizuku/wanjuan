@@ -25,7 +25,7 @@ export { Compressor } from './compress.mjs';
 export { Restorer } from './restore.mjs';
 export { classifyWaterMark } from './gate.mjs'; // v0.9.0-m5.3：水位→动作分类（Gate 增速门语义退役）
 export { NudgeManager } from './nudge.mjs';
-export { estimateTok } from './tokenizer.mjs';
+export { estimateTok, registerModelTokenizer, unregisterModelTokenizer, getTokenizerDiagnostics } from './tokenizer.mjs';
 export { Philosophy, PHILOSOPHY_KEEP_DROP } from './philosophy.mjs';
 
 // v0.9.0-m5.6（复审 A-P3）：models.json 缺失/损坏时不再 import 即崩——空表降级

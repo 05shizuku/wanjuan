@@ -140,7 +140,21 @@ export class Estimator {
   getCalibrationState(provider, model) {
     const rec = this.calib.get(this._key(provider, model));
     const n = rec?.n ?? 0;
-    return { n, calibrating: n < MIN_SAMPLES };
+    // M6：明确暴露校准成熟度，不能把先验/少量样本伪装成已收敛结果。
+    const confidence = n === 0 ? 'prior' : n < MIN_SAMPLES ? 'low' : n < 15 ? 'medium' : 'established';
+    return { n, calibrating: n < MIN_SAMPLES, confidence };
+  }
+
+  getDiagnostics(provider, model) {
+    const state = this.getCalibrationState(provider, model);
+    return {
+      provider, model,
+      ...state,
+      khat: this.getKhat(provider, model),
+      degraded: [...this.degraded],
+      estimator: 'character-heuristic-plus-khat',
+      baselineMode: 'host-supplied-residual',
+    };
   }
 
   observeUsage({ provider, model, usageInputTokens, estRaw, baseline = 0 }) {
@@ -260,10 +274,12 @@ export class Estimator {
     const khat = this.getKhat(provider, model);
     const estCal = estRaw * khat;
     const estFinal = Math.ceil(estCal * BIAS);
-    const { calibrating } = this.getCalibrationState(provider, model);
+    const calibration = this.getCalibrationState(provider, model);
+    const { calibrating } = calibration;
 
     return {
       counts, estRaw, khat, estCal, estFinal, calibrating,
+      calibrationConfidence: calibration.confidence, calibrationSamples: calibration.n,
       window: info.window, output: info.output,
     };
   }
