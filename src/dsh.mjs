@@ -55,7 +55,11 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
   // 原则漏网）产无 degraded 标的 0-input 记录。非数值一律丢弃遥测并标记。
   const num = (v) => {
     if (v === undefined || v === null || v === '') return NaN;
-    const n = Number(v);
+    // 复审 R11（片B P3-1）：布尔/数组排除（Number(true)=1、Number([])=0 曾通过且无 degraded）
+    if (typeof v === 'boolean' || Array.isArray(v)) return NaN;
+    const s = typeof v === 'string' ? v.trim() : v;
+    if (s === '') return NaN; // R11（片B1 P3）：空白字符串不再静默归 0
+    const n = Number(s);
     return Number.isFinite(n) ? n : NaN;
   };
   if (usage.inputTokens !== undefined) {
@@ -458,7 +462,9 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
         // 回退重试，这类块补桥即可通过；且宿主边界校验先于 LLM 摘要，失败重试零成本。
         // 其余 skip（区间不在表面/摘要不缩）维持终态，防每轮重烧 LLM。
         const skipErr = String(bridgeStatus[b.id]?.error ?? '');
-        if (skipErr.includes('not a balanced boundary')) {
+        // 复审 R11（片B P2-2）：与 classifyBridgeError 小写化同源——消费点同步（大小写
+        // 漂移时该类 skip 从「可重试」退化为死终态）
+        if (skipErr.toLowerCase().includes('not a balanced boundary')) {
           out.push(`${b.id}: skip 原因是边界不平衡（v0.8.1 已支持边界回退），重试`);
         } else {
           out.push(`${b.id}: 已终态（${skipErr.slice(0, 300)}），跳过`);
@@ -1305,11 +1311,13 @@ export function apply(ctx, config = {}) {
                 const prev = walkToUserStart(session, start);
                 if (prev === null || prev >= start) throw err;
                 start = prev;
+                liveStart = start; // 复审 R11（片B P2-1）：回退即提交——「回退后撞锁」场景解锁重试复用回退后区间
               } else if (low.includes('end seq')) {
                 const prevEnd = walkToBalancedEnd(session, end);
                 if (prevEnd === null || prevEnd >= end || prevEnd <= start) throw err;
                 plugin.pushLog('log', `M3.5：end 边界不平衡（${msg.slice(0, 90)}），回退 ${end}→${prevEnd} 重试`);
                 end = prevEnd;
+                liveEnd = end;
               } else throw err;
             }
           }
@@ -1714,7 +1722,12 @@ export function apply(ctx, config = {}) {
                 const batchTok = batch.reduce((s, m) => s + (m.tok || 0), 0);
                 if (batchTok < FOLD_MIN_BATCH_TOK) {
                   lowGainBatches += 1; lowGainTok += batchTok;
-                  plugin.pushLog('log', `批 ${bi + 1}/${batches.length} 收益不足（${batchTok} tok < ${FOLD_MIN_BATCH_TOK}，摘要成本 ~1.2K+）——跳过强折`);
+                  // 复审 R11（片B P3-3）：逐批行与聚合告警同款 30 分钟节流（独立键不抢配额）
+                  const lastLowGain = plugin._lastDivergeLog?.get(sessionId + '|lgb') ?? 0;
+                  if (Date.now() - lastLowGain > 30 * 60 * 1000) {
+                    plugin._lastDivergeLog.set(sessionId + '|lgb', Date.now());
+                    plugin.pushLog('log', `批 ${bi + 1}/${batches.length} 收益不足（${batchTok} tok < ${FOLD_MIN_BATCH_TOK}，摘要成本 ~1.2K+）——跳过强折`);
+                  }
                   continue;
                 }
                 const summary = batches.length > 1

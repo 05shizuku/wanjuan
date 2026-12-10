@@ -123,8 +123,10 @@ export class Store {
         // 复审 R3（分片 A 探针实证）：骨架字段显式字符串化——k/id 本身含 BigInt 时
         // 骨架的 JSON.stringify 会二次抛错冒泡出 append，兜底自身不得有洞；
         // R7（片1 P2-1 实测复现）：属性求值本身（ev 是 get+ownKeys 双抛 Proxy）也须在
-        // try 内——求值发生在调用之外则 catch 形同虚设，thunk 化彻底闭环
-        sanitizeNote = String(e2?.message ?? e2);
+        // try 内——求值发生在调用之外则 catch 形同虚设，thunk 化彻底闭环；
+        // R11（微审片3）：e2 本身可为 get-trap Proxy（throw 值任意）——e2?.message
+        // 求值同样进 _safeStr，第 4 冒泡点闭环
+        sanitizeNote = _safeStr(() => (e2?.message ?? e2) ?? 'unknown');
         clean = {
           k: _safeStr(() => ev?.k),
           id: _safeStr(() => ev?.id),
