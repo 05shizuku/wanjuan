@@ -48,12 +48,18 @@ export class BlocksManager {
       writeFailed = true;
       throw e;
     } finally {
-      closeSync(fd);
-      // 复审 R11（片C ④）：写失败即时清理唯一名 tmp（对齐 estimate 范式；close 后再删，
-      // Windows 下打开中的句柄不可删）
+      // 复审 R11（片C补跑2 ③）：closeSync 独立 try——极端句柄故障时不再替换原始错误
+      //（磁盘满被报告为 close 失败）且不跳过 writeFailed 的 tmp 清理
+      try { closeSync(fd); } catch {}
       if (writeFailed) { try { unlinkSync(tmp); } catch {} }
     }
-    renameSync(tmp, path);
+    try {
+      renameSync(tmp, path);
+    } catch (e) {
+      // 复审 R11（片C补跑2 ③）：rename 失败（Windows 目标被杀软/备份占用）即时清理 tmp
+      try { unlinkSync(tmp); } catch {}
+      throw e;
+    }
   }
 
   // v0.9.0-m5.6（复审 C-P2-6）：支持 rawRef——非默认命名的历史块按账本 rawRef 读取，
@@ -87,8 +93,15 @@ export class BlocksManager {
     } catch (e) {
       // 复审 R11（片C1 P3-1）：rawRef 解析为目录（手编账本 rawRef='' → resolved=base
       // 通过前缀检查）时 existsSync 通过但 readFileSync 抛原生 EISDIR——归一为
-      // BlockError 语义码，上层按 code 分支不再误判
-      throw new BlockError(e?.code === 'EISDIR' ? 'RAW_MISSING' : 'RAW_UNREADABLE', `块 ${blockId} 的原文不可读（${e?.code ?? e?.message ?? e}）：${path}`);
+      // BlockError 语义码，上层按 code 分支不再误判。
+      // 复审 R11（片C补跑2 ②）：existsSync→readFileSync TOCTOU 窗内被持锁实例删除
+      //（跨实例 unfold/reconcile）时 ENOENT 归 RAW_MISSING（真实语义：缺失，请
+      // reconcile），不再误报 RAW_UNREADABLE 误导排障
+      const code = e?.code;
+      throw new BlockError(
+        code === 'EISDIR' || code === 'ENOENT' ? 'RAW_MISSING' : 'RAW_UNREADABLE',
+        `块 ${blockId} 的原文不可读（${code ?? e?.message ?? e}）：${path}`
+      );
     }
     const out = [];
     const lines = text.split('\n');
