@@ -165,7 +165,10 @@ for (const s of top3) {
   const tStr = okT ? new Date(l.t).toISOString().slice(5, 16) : '时间未知';
   // 复审 R10（片D2 ⑤）：Number(null)/Number('') 折算为 0——khat 缺失显 '?'（C-P3-15 口径）
   const kStr = (l.khat == null || l.khat === '' || !Number.isFinite(Number(l.khat))) ? '?' : Number(l.khat).toFixed(3);
-  console.log(`  ${s.f.replace(dir + '/', '').replace(dir, '.')} 共${s.n}条 | 最新: ${tStr} input=${Number.isFinite(l.input) ? l.input : '?'} khat=${kStr}`);
+  // v0.10.3 复审 W24（第 5 轮，三审观察）：Windows 路径分隔符不匹配 dir+'/'——先剥
+  // 前缀再统一显示分隔符（纯显示层，不影响统计）
+  const relF = s.f.startsWith(dir) ? s.f.slice(dir.length).replace(/^[\\/]/, '.') : s.f;
+  console.log(`  ${relF} 共${s.n}条 | 最新: ${tStr} input=${Number.isFinite(l.input) ? l.input : '?'} khat=${kStr}`);
 }
 
 // ---- 3. 新机制在岗证据：k̂ calib + 根锁 + 会话 baseline（两种目录形态都扫） ----

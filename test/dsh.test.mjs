@@ -2492,7 +2492,9 @@ test('v0.8.3 F1b：compact 归档中断（部分旧卷已移）——重放收�
     // 注入：0000 已写、归档中途——只移第一卷，其余残留
     const events = ledger1._compactionEvents();
     wf(join(dir, 'ledger.0000.jsonl'), events.map((ev) => JSON.stringify(ev) + '\n').join(''), 'utf8');
-    const segs = rds(dir).filter((f) => /^ledger\.\d{4}\.jsonl$/.test(f) && f !== 'ledger.0000.jsonl').sort();
+    // v0.10.3 复审 W1：镜像 store.mjs（\d{4,} + 数值序）
+    const segs = rds(dir).filter((f) => /^ledger\.\d{4,}\.jsonl$/.test(f) && f !== 'ledger.0000.jsonl')
+      .sort((a, b) => Number(a.match(/^ledger\.(\d{4,})\.jsonl$/)[1]) - Number(b.match(/^ledger\.(\d{4,})\.jsonl$/)[1]));
     assert.ok(segs.length >= 2, '前置：多卷存在（实际 ' + segs.length + '）');
     const adir = join(dir, 'archive', '1000');
     mkd(adir, { recursive: true });

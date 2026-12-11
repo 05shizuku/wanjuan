@@ -44,6 +44,9 @@ if (mode === 'post-0000') process.exit(9);
 // ② 归档第一个旧卷（中断点：剩余卷留在原位）
 const adir = join(dir, 'archive', 'crash-child');
 mkdirSync(adir, { recursive: true });
-const oldVol = readdirSync(dir).filter((f) => /^ledger\.(\d{4})\.jsonl$/.test(f) && f !== 'ledger.0000.jsonl').sort()[0];
+// v0.10.3 复审 W1：镜像 store.mjs SEG_RE（\d{4,}）与数值排序（混合位数下字典序会选错旧卷）
+const _ccRe = /^ledger\.(\d{4,})\.jsonl$/;
+const oldVol = readdirSync(dir).filter((f) => _ccRe.test(f) && f !== 'ledger.0000.jsonl')
+  .sort((a, b) => Number(a.match(_ccRe)[1]) - Number(b.match(_ccRe)[1]))[0];
 if (oldVol) renameSync(join(dir, oldVol), join(adir, oldVol));
 process.exit(9); // 归档中途真实死亡

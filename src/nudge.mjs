@@ -26,13 +26,20 @@ import { estimateTok } from './tokenizer.mjs'; // M5.4：统一口径（旧本�
 export class NudgeManager {
   constructor({ philosophy = new Philosophy(), minSize = 10_000, tailKeepTok = 30_000 } = {}) {
     this.philosophy = philosophy;
-    this.minSize = minSize;
-    this.tailKeepTok = tailKeepTok;
+    // v0.10.3 复审 W18（第 4 轮，P3-9）：构造参数钳制——NaN tailKeepTok 让 keep>0 恒
+    // false（尾部保留窗整个消失，最新消息也列为候选，偏晚保留危险方向）；minSize 非正
+    // 数每消息一候选。tailKeepTok 的 0/负值是有意语义（≤0 = 无尾窗全候选），保留。
+    this.minSize = Number.isFinite(minSize) && minSize > 0 ? minSize : 10_000;
+    this.tailKeepTok = Number.isFinite(tailKeepTok) ? tailKeepTok : 30_000;
     this.rangeStates = new Map();
   }
 
   findCandidates(activeMessages, { tailKeepTok } = {}) {
-    const keep = tailKeepTok ?? this.tailKeepTok;
+    // v0.10.3 复审 W20（第 5 轮，三审 P3-2）：每调用参数同款钳制——NaN 非 nullish 绕过
+    // ??，直通会让 keep>0 恒 false（尾部保留窗整个消失，最新消息进候选，偏晚保留危险
+    // 方向）；回退实例钳制值。0/负值 = 无尾窗全候选的有意语义保留。
+    const raw = tailKeepTok ?? this.tailKeepTok;
+    const keep = Number.isFinite(raw) ? raw : this.tailKeepTok;
 
     // 修：tailKeepTok ≤ 0 时整段都当候选，不设尾部保留窗
     let tailStart = activeMessages.length;

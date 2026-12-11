@@ -200,7 +200,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
           const tail = readFileSync(path, 'utf8').trim().split('\n').slice(-100);
           // v0.9.0-m5.9（复审 A-P3）：轮转原子化（tmp+rename，对齐 diagnose.record 同款）——
           // 裸截断重写的崩溃窗口正是坏行来源
-          const rtmp = path + '.tmp';
+          // v0.10.3 复审 W3：tmp 唯一化对齐全库范式（Date.now-pid-rand，理由同 diagnose.mjs）
+          const rtmp = `${path}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
           writeFileSync(rtmp, tail.join('\n') + '\n' + line, 'utf8');
           renameSync(rtmp, path);
           return;
@@ -240,7 +241,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
           : baseSid;
         this._dirMapping.set(key, mapped);
         if (!this.readOnly) try {
-          const mt = join(this.dir, `.dirmapping-${Date.now()}.tmp`);
+          // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+          const mt = join(this.dir, `.dirmapping-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`);
           writeFileSync(mt, JSON.stringify(Object.fromEntries(this._dirMapping)), 'utf8');
           renameSync(mt, join(this.dir, 'dirmapping.json'));
         } catch (e) {
@@ -255,7 +257,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
         this._legacyAdopted = true;
         // v0.7.6 P2(C2)：tmp+rename 原子写（与 host-bridge.json 同款）
         try {
-          const otmp = join(this.dir, `.owner-${Date.now()}.tmp`);
+          // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+          const otmp = join(this.dir, `.owner-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`);
           writeFileSync(otmp, JSON.stringify({ sid: key, at: Date.now() }), 'utf8');
           renameSync(otmp, join(this.dir, 'owner.json'));
         } catch (e) {
@@ -341,14 +344,20 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       for (const [provider, ms] of Object.entries(disk)) {
         if (provider === '__proto__' || provider === 'constructor' || provider === 'prototype') continue;
         const pp = (models[provider] ??= {});
-        Object.assign(pp, ms);
+        // 复审 R30（Z1 P3）：model 级同款过滤——Object.assign 的 [[Set]] 语义曾让
+        // model 级 '__proto__' 键改写 pp 容器的 [[Prototype]]（provider 级已滤、嵌套层漏网）
+        for (const [mk, mv] of Object.entries(ms ?? {})) {
+          if (mk === '__proto__' || mk === 'constructor' || mk === 'prototype') continue;
+          pp[mk] = mv;
+        }
       }
     } catch {}
   }
 
-  // 工具与桥接状态的归属：最近活跃会话（单线程事件循环下与调用方一致）
-  _currentWj() {
-    return this.getOrCreate(this._currentSessionId ?? 'default').wj;
+  // 工具与桥接状态的归属：显式会话身份（W30 exec.agent.session.id）优先，
+  // 回退最近活跃会话（单线程事件循环下与调用方一致）
+  _currentWj(sidOverride = null) {
+    return this.getOrCreate(sidOverride ?? this._currentSessionId ?? 'default').wj;
   }
 
   // v0.7.7 P0-2(D)+P1-7(D)：块锚统一提取——先扫折叠消息的 seq（自压缩后恒空：折叠消息的
@@ -367,7 +376,7 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
     return null;
   }
 
-  async _toolCompress(args) {
+  async _toolCompress(args, sidOverride = null) {
     // v0.8.0-phase1a（第三轮 P0）：只读闸门优先于影子模式（根锁实例两者同置，只读原因更精确）
     if (this.readOnly) {
       return '只读实例：根目录锁被其他进程持有，wj_compress 需要写账本与宿主表面，请到持有根锁的实例操作。';
@@ -376,7 +385,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       return '影子模式：只提示，不真的折叠。把 shadowMode 设为 false 才生效。';
     }
     // v0.7.5 P2-1：入口快照会话指针——桥接 await 期间实时指针可能切换
-    const sid = this._currentSessionId ?? 'default';
+    // v0.10.3 复审 W30：exec.agent.session.id（工具 dispatch 的单次调用身份）优先于单槽
+    const sid = sidOverride ?? this._currentSessionId ?? 'default';
     const hostSession = this._hostSessions?.get(sid) ?? this._lastHostSession; // v0.7.7 P1-4(D)：按入口会话取
     const wj = this.getOrCreate(sid).wj;
     const before = new Set(wj.ledger.listBlocks().map((b) => b.id));
@@ -476,7 +486,8 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       if (pruned) {
         srec.bridgeStatus = bridgeStatus;
         const bp = join(srec.sid, 'host-bridge.json');
-        const tp = bp + '.tmp';
+        // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+        const tp = `${bp}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
         writeFileSync(tp, JSON.stringify(bridgeStatus, null, 2), 'utf8');
         renameSync(tp, bp);
       }
@@ -575,9 +586,14 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
 
 function buildTools(plugin) {
   const makeTool = (name, description, properties, required, rawHandler) => {
-    const wrappedHandler = async (args) => {
+    // v0.10.3 复审 W30（第 7 轮，红队裁决 2 推翻后缓解）：宿主真实契约为两参
+    //（dsh-tools: `tool.execute(exec.arguments, exec)`，exec.agent.session.id 被宿主
+    // 生产路径消费）——透传 exec 供各工具解析显式会话身份，消除「多会话事件交错
+    // 插入 → _currentSessionId 单槽错绑」的竞态面；exec/agent 缺失（测试直调/旧宿主）
+    // 自动回退单槽，行为不变（向后兼容）。
+    const wrappedHandler = async (args, exec) => {
       try {
-        const result = await rawHandler(args);
+        const result = await rawHandler(args, exec);
         const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
         return { content: [{ type: 'text', text }] };
       } catch (err) {
@@ -625,14 +641,14 @@ function buildTools(plugin) {
         summary: { type: 'string', description: '摘要内容' },
       },
       ['summary'],
-      (args) => plugin._toolCompress(args)
+      (args, exec) => plugin._toolCompress(args, exec?.agent?.session?.id ?? null) // W30：单次调用身份优先
     ),
     makeTool(
       'wj_reconcile',
       '补桥：对账本已折叠但宿主原生压缩未打通的历史块，补发 compactRegion。修复「账本折了、真实上下文还在」的错位。',
       {},
       [],
-      () => plugin._toolReconcile()
+      (_args, exec) => plugin._toolReconcile(exec?.agent?.session?.id ?? null) // W30：单次调用身份优先（sidOverride 入口复用）
     ),
     makeTool(
       'wj_decompress',
@@ -642,10 +658,10 @@ function buildTools(plugin) {
         mode: { type: 'string', description: 'context（默认，返回原文，超预算截断）或 file（返回 raw 文件路径）' },
       },
       ['blockId'],
-      (args) => {
+      (args, exec) => {
         // v0.10.1（第 15 轮设计裁决）：context 模式不再写账本（档案只读）——只读实例可调阅。
         // 旧闸门的前提「context 恢复需要写账本（recordUnfold）」已随消费语义一并退役。
-        const wj = plugin._currentWj(); // 模型不知道 sessionId，跟随当前活跃会话
+        const wj = plugin._currentWj(exec?.agent?.session?.id ?? null); // W30：单次调用身份优先，回退当前活跃会话
         const res = wj.restorer.decompress(args.blockId, args.mode ?? 'context');
         // 复审 R11（片D P3）：null = 父块 children 全 gone（幂等）——转提示文案
         //（原实现返回字符串提示，null 化后由此处统一转译）
@@ -694,8 +710,8 @@ function buildTools(plugin) {
       '在折叠块中检索（注意：仅支持子串/连续短语匹配，暂不支持多词分词 AND 检索；检索范围为块摘要与主题，原文请用 wj_decompress）。',
       { query: { type: 'string', description: '检索词' } },
       ['query'],
-      (args) => {
-        const wj = plugin._currentWj(); // 模型不知道 sessionId，跟随当前活跃会话
+      (args, exec) => {
+        const wj = plugin._currentWj(exec?.agent?.session?.id ?? null); // W30：单次调用身份优先，回退当前活跃会话
         const res = wj.restorer.search(args.query);
         // v0.8.3 R1b：meta 撕裂的块显式排除并告知——不再静默消失
         if (res.metaErrors.length > 0) {
@@ -709,13 +725,13 @@ function buildTools(plugin) {
       '把已折叠块的全部消息恢复为活跃（纯账本记账修复：不投递原文进上下文）。用于误折叠纠正；需要看原文细节请用 wj_decompress。',
       { blockId: { type: 'string', description: '要恢复的块 ID（如 b1）' } },
       ['blockId'],
-      (args) => {
+      (args, exec) => {
         // v0.8.0-phase1a（第三轮 P0）：只读闸门——unfold 写账本（recordUnfold → Store.append）
         if (plugin.readOnly) return '只读实例：根目录锁被其他进程持有，wj_unfold 需要写账本，请到持有根锁的实例操作。'; // 误折叠纠正仍需写账本；只读调阅原文请用 wj_decompress
         // 复审 R6（片2 P3-1）：影子模式闸门——Config 声明「写类工具全停」，unfold 与
         // wj_compress/wj_reconcile 同族（写账本），此前漏 gate 与声明面矛盾
         if (plugin.shadowMode) return '影子模式：只提示，不真的折叠——wj_unfold 的账本写入已停用。';
-        const wj = plugin._currentWj();
+        const wj = plugin._currentWj(exec?.agent?.session?.id ?? null); // W30：单次调用身份优先，回退当前活跃会话
         // 不调 getBlock：unfold 的 _apply 会删除块记录（BlockError），消息计数天然幂等
         let count = 0;
         for (const m of wj.ledger.messages.values()) {
@@ -747,12 +763,25 @@ function buildTools(plugin) {
             const mutFailed = [];
             for (const m of wj.ledger.getActiveMessages()) {
               if (!lackedBefore.has(m.id)) continue;
-              if (typeof m.content === 'string' && m.content.length > 0) {
+              // v0.10.3 复审 W31（第 7 批端到端冒烟 P2）：结构化 content 放行——与 enrichFromRaw
+              // 同步（宿主 ContentBlock[] 主形态原被字符串硬守卫挡住，mut 零持久化重启即三无）。
+              // bytes 统一 JSON 口径（W31 复审 nit1 修正：与 recordOne 的
+              // Buffer.byteLength(JSON.stringify(newC)) 逐位一致，消除跨路径审计漂移）；
+              // 不可序列化（循环引用等）计入 mutFailed loud，消毒管线兜底语义不变。
+              // 空串静默跳过（nit2 登记：无信息量不落 mut，raw 兜底恒在，非失败不计 mutFailed）。
+              const c = m.content;
+              if (c === undefined || c === null || (typeof c === 'string' && c.length === 0)) continue;
+              try {
+                let bytes;
                 try {
-                  wj.ledger.recordMut({ id: m.id, at: nowMs, bytes: Buffer.byteLength(m.content), content: m.content, tok: m.tok ?? 0 });
-                } catch (e) {
-                  mutFailed.push(m.id); // 复审 R28（X1 F2）：部分失败不再静默——重启丢 content 需信号
+                  bytes = Buffer.byteLength(JSON.stringify(c));
+                } catch (se) {
+                  mutFailed.push(m.id); // 不可序列化 content：比对/持久化无意义，loud 后跳过
+                  continue;
                 }
+                wj.ledger.recordMut({ id: m.id, at: nowMs, bytes, content: c, tok: m.tok ?? 0 });
+              } catch (e) {
+                mutFailed.push(m.id); // 复审 R28（X1 F2）：部分失败不再静默——重启丢 content 需信号
               }
             }
             if (mutFailed.length > 0) plugin.pushLog('warn', `[unfold] ${mutFailed.length} 条消息的 content 持久化（mut）失败：${mutFailed.slice(0, 5).join('、')}——重启后将再丢失，考虑重新 unfold`);
@@ -775,8 +804,8 @@ function buildTools(plugin) {
       '生成缓存命中率与责任归属报告。可选 logTail 深读落盘日志尾部（事故现场审计）。',
       { logTail: { type: 'number', description: '额外读取 wanjuan.log.jsonl 尾部行数（≤200，缺省 0 只看内存日志环）' } },
       [],
-      (args) => {
-        const wj = plugin._currentWj(); // v0.6.19：跟随当前活跃会话（与 wj_compress 一致）
+      (args, exec) => {
+        const wj = plugin._currentWj(exec?.agent?.session?.id ?? null); // W30：单次调用身份优先；v0.6.19：跟随当前活跃会话（与 wj_compress 一致）
         if (!wj || !wj.diagnoser || typeof wj.diagnoser.readAll !== 'function') {
           throw new Error('诊断器尚未初始化');
         }
@@ -1023,7 +1052,10 @@ export function apply(ctx, config = {}) {
         boot: _boot, // v0.9.0-m5.7：boot 戳入档（restart 归因 + 跨进程追溯）
       });
       if (recOut) plugin._lastDiagRecord?.set(sessionId, recOut); // v0.9.0-m5.7：遥测缓存前滚
-      if (foldAt !== undefined) plugin._lastFoldAt?.delete(sessionId);
+      // v0.10.3 复审 W27（第 6 轮，审核采纳）：foldAt 打点只在遥测成功落盘时消费——
+      // record IO 失败返回 null（W17）后照常 delete 会让 compress-repay 归因窗口在
+      // 遥测丢失的同一次调用被白白消费（注释与行为的语义漂移收口）
+      if (recOut && foldAt !== undefined) plugin._lastFoldAt?.delete(sessionId);
     } catch (e) {
       plugin.pushLog('warn', `diagnoser.record fail: ${e.message}`);
     }
@@ -1044,7 +1076,8 @@ export function apply(ctx, config = {}) {
       if (sessionId && !plugin.readOnly && nowTs >= (plugin._calibSavedAt?.get(sessionId) ?? 0) && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
         const sdir = plugin.getOrCreate(sessionId)?.sid;
         if (sdir) {
-          const ct = join(sdir, 'calib.json.tmp');
+          // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+          const ct = join(sdir, `calib.json.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
           writeFileSync(ct, JSON.stringify({
             baseline: plugin._sessionBaseline?.get(sessionId) ?? null,
             lastRealInput: plugin._lastRealInput?.get(sessionId) ?? null,
@@ -1101,7 +1134,8 @@ export function apply(ctx, config = {}) {
         ...(typeof info?.context?.contextWindow === 'number' ? { window: info.context.contextWindow } : {}),
         ...(typeof info?.defaultMaxTokens === 'number' ? { output: info.defaultMaxTokens } : {}),
       };
-      const tmp = path + '.tmp';
+      // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+      const tmp = `${path}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
       writeFileSync(tmp, JSON.stringify(disk, null, 2), 'utf8');
       renameSync(tmp, path); // 原子替换
     } catch (e) {
@@ -1179,7 +1213,8 @@ export function apply(ctx, config = {}) {
           let cb = {};
           try { cb = JSON.parse(readFileSync(cpath, 'utf8')); } catch {}
           if (cb.lastRealInput) {
-            const ct = `${cpath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            // v0.10.3 复审 W28（第 6 轮收敛批 F3）：补 pid——与 W3 全库 Date.now-pid-rand 范式一致
+            const ct = `${cpath}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
             writeFileSync(ct, JSON.stringify({ baseline: cb.baseline ?? null, lastRealInput: null }), 'utf8');
             renameSync(ct, cpath);
           }
@@ -1193,7 +1228,8 @@ export function apply(ctx, config = {}) {
       srec.bridgeStatus = srec.bridgeStatus ?? {};
       srec.bridgeStatus[blockId] = rec;
       const bridgePath = join(srec.sid, 'host-bridge.json');
-      const tmpPath = bridgePath + '.tmp';
+      // v0.10.3 复审 W3：tmp 唯一化（Date.now-pid-rand，全库范式统一）
+      const tmpPath = `${bridgePath}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
       writeFileSync(tmpPath, JSON.stringify(srec.bridgeStatus, null, 2), 'utf8');
       renameSync(tmpPath, bridgePath); // 原子替换：多进程下不会读到半截 JSON
     } catch (e) {
@@ -1595,7 +1631,19 @@ export function apply(ctx, config = {}) {
     // a1 才是 SessionEvent（有 .type/.data/.time）。
     const ev = a1 && a1.type ? a1 : a0;
     if (!ev || !ev.type) return;
-    const sessionId = ev.sessionId ?? a0?.id ?? 'default';
+    // v0.10.3 复审 W7（第 3 轮，P3-2）：ev.sessionId 与 a0.id 双源不一致 = 异常形态——
+    // 跨会话错配会让指纹驱逐按 C 账本配 D 表面（readOk 全成功 + drift=0）全量误驱逐
+    //（evict 不可逆），同源错绑还会污染回溯与桥接目标。loud（30 分钟节流）+ 锚定 a0.id
+    //（surface/eventAt 均从 a0 读，Session 对象是唯一事实源）。
+    let sessionId = ev.sessionId ?? a0?.id ?? 'default';
+    if (ev.sessionId && a0?.id && ev.sessionId !== a0.id) {
+      sessionId = a0.id;
+      const lastMismatch = plugin._lastDivergeLog?.get('sid-mismatch') ?? 0;
+      if (Date.now() - lastMismatch > 30 * 60 * 1000) {
+        plugin._lastDivergeLog.set('sid-mismatch', Date.now());
+        plugin.pushLog('warn', `session/event 双源会话 id 不一致（event=${ev.sessionId} vs session=${a0.id}）——已按 session 对象归属`);
+      }
+    }
     try {
       const { wj } = plugin.getOrCreate(sessionId);
       plugin._hostSessions.set(sessionId, a0); // v0.7.7 P1-4(D)：按会话记录宿主 Session
@@ -1630,7 +1678,8 @@ export function apply(ctx, config = {}) {
                 const sev = a0.eventAt?.(sq);
                 const t = String(sev?.type ?? '');
                 if (!t.includes('user') && !t.includes('assistant') && !t.includes('tool')) continue;
-                const msg = (t.includes('assistant') || t.includes('tool')) ? sev?.data?.message : sev?.data;
+                // v0.10.3 复审 W6：同款 data.id 直挂兜底——回溯路径 msg=undefined 曾静默漏记该形态的 tool 结果
+                const msg = (t.includes('assistant') || t.includes('tool')) ? (sev?.data?.message ?? sev?.data) : sev?.data;
                 if (!msg?.id || wj.ledger.messages.has(msg.id)) continue;
                 // 复审 R12（片A P3）：回溯接入 tokenizer 透传链——assistant 节点 source 可直供
                 const bsrc = t.includes('assistant') ? (msg?.source ?? {}) : {};
@@ -1709,7 +1758,10 @@ export function apply(ctx, config = {}) {
                 if (sev) readOk++;
                 const t = String(sev?.type ?? '');
                 if (!t.includes('user') && !t.includes('assistant') && !t.includes('tool')) continue;
-                const mid = (t.includes('assistant') || t.includes('tool')) ? sev?.data?.message?.id : sev?.data?.id;
+                // v0.10.3 复审 W6（第 3 轮，P3-1）：对齐 tryHostCompaction 锚点扫描的
+                // data.id 兜底——tool/result 载荷 data.id 直挂（无 message 包装）形态下
+                // drift 恒 >0，M5.1 护栏永久跳过驱逐且零信号
+                const mid = (t.includes('assistant') || t.includes('tool')) ? (sev?.data?.message?.id ?? sev?.data?.id) : sev?.data?.id;
                 if (mid) surfaceIds.add(mid);
                 else drift++; // v0.7.7 P0-3(D)：user/assistant/tool 节点竟无 id
               }
@@ -1813,7 +1865,13 @@ export function apply(ctx, config = {}) {
         // P1-A：分母减去 output reserve，与 estimator.fits 语义对齐（否则折叠偏晚约 output×0.95）
         // 已知边界：est.output 与 window 不同源（output 静态来自 models.json/学习文件，window 动态解析自宿主注册表）——
         // 未知模型 output 兜底 8192，对大窗口偏保守（折叠偏早方向，安全）
-        const usable = Math.max(1, window - (est.output ?? 0));
+        // v0.10.3 复审 W23（第 5 轮，三审 P3-6）：跨源组合防御——宿主注册表窗口收缩到
+        // < models.json output 时 usable=max(1,负)=1 → 每 turn 恒 emergency 全量折叠；
+        // 对齐 estimate.mjs okRel 同式钳 output ≤ window×10%（正常模型 output ≪ window×10%
+        // 不受影响；正常路径 128000/8192 数值逐位不变）
+        const rawOutput = Number.isFinite(est.output) && est.output > 0 ? est.output : 0;
+        const effOutput = Math.min(rawOutput, Math.floor(window * 0.1));
+        const usable = Math.max(1, window - effOutput);
         // v0.7 baseline 附加量模型：账面水位 = (estFinal + baseline) / usable——
         // estFinal 只含账本可见消息的估算，结构性开销（system/tools/挂载前历史）由 baseline 加法补上。
         const sessionBaseline = plugin._sessionBaseline?.get(sessionId)?.baseline ?? 0;
@@ -1865,7 +1923,9 @@ export function apply(ctx, config = {}) {
             // v0.9.0-m5.6（复审 A-P2-3）：新鲜观测下 usageRatio 已被真实水位替换（emergency ⟹ 真实 ≥95%）；
             // 观测陈旧时账面可能受 k̂ 虚高影响——不改变保守折叠方向（可恢复 > 溢出 400），但打标可观测。
             const realChk = plugin._lastRealInput?.get(sessionId);
-            const realFresh = realChk && Date.now() - realChk.t < 30 * 60 * 1000 && Number.isFinite(realChk.input) && realChk.input > 0;
+            // v0.10.3 复审 W8（第 3 轮，P3）：补 now>=real.t 时钟回拨防线（与 1837 主替换同款）——
+            // 未来时刻的旧观测会让诊断标失真（仅诊断路径，主替换防线已在）
+            const realFresh = realChk && Date.now() >= realChk.t && Date.now() - realChk.t < 30 * 60 * 1000 && Number.isFinite(realChk.input) && realChk.input > 0;
             if (!realFresh) plugin.pushLog('log', '[水位] emergency 触发时无 30 分钟内真实观测（账面口径），按保守方向仍折叠');
             // R13-P3-5：窗口来自兜底口径时的诊断标（分母偏保守，对齐 realFresh 陈旧标）
             if (windowSource === 'fallback') plugin.pushLog('log', '[水位] emergency 触发时窗口来自兜底口径（宿主注册表未解析/未知模型）——分母偏保守');
@@ -2039,6 +2099,27 @@ export function apply(ctx, config = {}) {
               plugin.pushLog('log', '[nudge] 被降频规则过滤——已清未消费的旧 pending，停止重注入');
             }
             plugin.pushLog('warn', `⚠️ 水位达到 ${(usageRatio * 100).toFixed(1)}%，nudge 被降频规则过滤（建议主动调用 wj_compress 折叠最老消息${span}）。`);
+          }
+        } else {
+          // v0.10.3 复审 W5（第 3 轮，P2-2）：水位回落 <80% = 压力解除——已注入未消费的
+          // pending 是过时菜单（继续跨 turn 重注入会诱导撞「区间无效」，且 reject 降频
+          // 被绕过：水位回落窗内 turn/end 不进 nudge 分支，3-strike 状态永不推进）。
+          // 记 reject 推进降频状态并清除，pre-step 不再重注入；emergency 分支不清
+          //（水位 ≥95% 时保留菜单供模型手动响应是合理路径）。
+          const stale = plugin._pendingNudge.get(sessionId);
+          if (stale) {
+            if (stale.injectedAt !== undefined && (stale.candidates?.length ?? 0) > 0) {
+              try {
+                // v0.10.3 复审 W27b（第 6 轮，审核采纳）：turn 口径与 nudge 分支同源
+                //（宿主 ev.data.turn 优先，自增计数器兜底）——纯计数器口径在宿主提供
+                // turn 且不同基时会让 3-strike 的 (currentTurn−lastTurn)≥3 跨基失真。
+                // W5 不递增计数器（递增是水位触发轮的记账语义），宿主缺 turn 时与
+                // nudge 的 myTurn=counter+1 差 1，对 3-turn 窗判定不敏感。
+                wj.nudge.recordRejectCandidates(stale.candidates, ev.data?.turn ?? plugin._turnCounters?.get(sessionId) ?? 0);
+                plugin.pushLog('log', `[nudge] 水位回落至 ${(usageRatio * 100).toFixed(1)}%，未消费旧菜单已记 reject 并清除`);
+              } catch (e) { plugin.pushLog('warn', `[nudge] 回落清账失败：${e.message}`); }
+            }
+            plugin._pendingNudge.delete(sessionId);
           }
         }
         // v0.6.4：自动补桥——本轮若有折叠桥接则排队在其后，避免宿主并发压缩冲突；

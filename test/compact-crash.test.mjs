@@ -169,7 +169,9 @@ test('compact 部分归档中断：前 k 卷已归档、后续卷残留（排列
 
     writeMinimalStream(dir, ledger);
     // 排列 C：归档前 k 个旧卷（保留最后一卷——fold 事件所在），模拟 rename 中断
-    const oldVolumes = readdirSync(dir).filter((f) => /^ledger\.(\d{4})\.jsonl$/.test(f) && f !== 'ledger.0000.jsonl').sort();
+    // v0.10.3 复审 W1：镜像 store.mjs（\d{4,} + 数值序）——混合位数下字典序会把 10000 排在 9999 前
+    const oldVolumes = readdirSync(dir).filter((f) => /^ledger\.(\d{4,})\.jsonl$/.test(f) && f !== 'ledger.0000.jsonl')
+      .sort((a, b) => Number(a.match(/^ledger\.(\d{4,})\.jsonl$/)[1]) - Number(b.match(/^ledger\.(\d{4,})\.jsonl$/)[1]));
     assert.ok(oldVolumes.length >= 2, `前置：多卷存在（实际 ${oldVolumes.length} 卷）`);
     const adir = join(dir, 'archive', 'partial-test');
     mkdirSync(adir, { recursive: true });

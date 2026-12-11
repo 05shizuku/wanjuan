@@ -3,6 +3,26 @@
 > 完整提交级历史见 `git log`；本文件按里程碑归纳用户可感知的变化。
 > 版本号规则：v0.x.y——x=里程碑族，y=批号；m5.N = M5 收尾的第 N 刀。
 
+## v0.10.3（2026-12-11，独立子代理全量复审循环第 1 批）
+
+- **SEG_RE 段号 4 位下限**：`\d{4}` → `\d{4,}`——第 10000 卷起 5 位段文件名不被构造/replay/compact 识别（三处同源静默丢卷）；三处排序同步数值化；crash-child 与测试镜像同步。推翻 v0.10.2「SEG_RE 卷号理论极端」登记不修。
+- **账本数值钳制收尾**：recordMsg `bytes`、recordMut `at`/`bytes` 补钳制（tok/at 已钳的漏网变体；msg 恒带 bytes 按 DESIGN schema，mut bytes undefined 保持丢键）。
+- **tmp 唯一化全库收口**：diagnose.record + dsh.mjs 8 处统一 `Date.now-pid-rand` 范式。推翻 v0.10.2「calib tmp 固定名」登记不修。
+- **nudge 水位回落清账**：水位回落 <80% 时已注入未消费的 pending 记 reject 并清除——封堵跨 turn 重复注入过时菜单 + 3-strike 降频被绕过。
+- **压缩流 stubs/atRange 内存重建（P2）**：`_compactionEvents` 从内存 folded 消息重建快照轴（与 ids 重建对称）——旧格式 fold / 同块多 fold 混合态压缩后 stub 不再退化为三无（m5.8 根修⑥的等价性回退封口）；atRange 永久 null 的旧格式块从内存 at 并集回填；>2 万成员跳过（与 compress 保险丝同域）。
+- **promote 环防护 + assertInvariants 环检测**：recordPromote 拒绝 parent 非法/自环/双向祖先链环；不变式断言新增 promotedInto 链环检测（手编账本环不再零信号收敛）。
+- **双栖块原文可达语义补全**：children 与自身 ids/rawRef 并存的混合形态（库允许落盘），decompress context/file 模式并入自身原文——自身折叠内容不再永久不可达。次级行为变化：双栖块自身 raw 缺失/损坏时 decompress 由「返回子块内容」变「整体 RAW_MISSING/RAW_CORRUPT_LINE loud」（符合「交付内容必须完整」既有裁决）。
+- **指纹/回溯 data.id 直挂兜底 + session/event 双源 id 校验 + realFresh 时钟回拨防线**：M5.1 永久停摆零信号封口；跨会话错配误驱逐防线。
+- **第 5 轮收口（三审采纳）**：findCandidates 每调用 tailKeepTok 钳制（NaN 绕过 ?? 尾窗消失）；超大块 stubs 回退补 stub-snapshot-skipped 可见化；lock.acquire 重入守卫；usable 跨源组合钳 output ≤ window×10%（恒 emergency 防线）；daily-snapshot Windows 路径显示。
+- **第 6 轮收口（末批审核采纳）**：estimate 表级敌意独立 degrade 键（bad-model-table）；compact 失败路径 tmp 清理；foldAt 归因打点只在遥测落盘成功时消费；W5 reject 记账 turn 口径与 nudge 分支同源。新增 6 钉（tmp 清理 ×2 / __proto__ 往返 / 双抛 Proxy 表 / record 失败 loud / NudgeManager 钳制）+ W14 钉字段集防漂移。
+- **第 7 批（红队对抗，两项登记不修裁决推翻后升级修复）**：**压缩流 promote 死引用过滤**（换父+unfold+compact 实测曾致 5 项消费方漂移与水位守恒破坏——promote 事件按内存终态过滤 children，空则不输出；assertInvariants 新增死引用 loud）+ **工具 exec 身份通道**（宿主真实契约为两参 `tool.execute(args, exec)`——6 个 wj_* 工具经 `exec.agent.session.id` 解析显式会话归属，消除多会话事件交错的单槽错绑竞态；exec 缺失自动回退单槽向后兼容）。文档/配置盲区扫描：DESIGN §4/§7 过强断言与旧工具名修正、CI 统一 npm test 口径、files 补 docs/。新增 2 钉（重提升自愈链 / 两参身份通道）。
+- **端到端集成冒烟（第 7 批第三维度，11/11 步全过）**：发现并修复 **W31 数组型 content 回灌缺口（P2）**——宿主 ContentBlock 主形态经「折叠→自压缩→unfold」后 content 永不回灌、mut 零落盘、重启即三无 stub（enrichFromRaw 与 unfold mut 路径的字符串硬守卫改结构化放行）。+1 钉（数组 content 跨重放）；e2e 取证断言翻转为修复后行为验证，11/11 复跑全 PASS；测试 348 → 349 全绿。
+- **第 8 批复审（第 7 轮改动复审批）**：W29/W30 核心改动复审通过（6 项验证全过，兼容面 23 处调用点核实）；W31 判定收敛——mut bytes 统一 JSON 口径（消除跨路径审计漂移）；1 项 P3 边缘既有缺陷登记（虚拟父块重提升的重放顺序问题，生产不可达，W29 loud 化已使其可见，后续可在发射排序修复）；src 行数预算 → 5300。**第 7+ 批循环收敛判定：✅（红队/盲区/端到端三维度发现全部处置，两份复审均判通过/收敛）**。
+- **收敛批（收敛判定审核采纳）**：修正 W20 回归钉恒真（对照移至默认实例，恢复防回退鉴别力）；补 W22 重入守卫专属钉；calib 观测失效 tmp 补 pid。测试 339 → 346 全绿。审核循环收敛判定：✅（src 层零缺陷，登记不修 14 项全部经复核维持）。
+- **估算/账本/遥测 API 硬化**：estimate 请求形状防御（非数组 messages 零 degrade 可见化，不再裸 TypeError/静默 fail-open）+ opts null 防御 + _lookupModel 陷阱表 try；recordMsg seq 钳制；diagnose.record append 失败丢弃该条并 loud（不再抛穿事件链）；store.writeBlock 失败路径 tmp 清理；_sanitize own '__proto__' 键 defineProperty（消毒路径与首试表示一致）；NudgeManager 构造参数钳制；未知事件类型重放可见化。
+- 新增 13 个回归钉（5 位段号 ×3 / bytes 与 mut 钳制 ×2 / stubs 重建 ×2 / promote 环 ×3 / 双栖块 / 形状防御 / seq 钳制）；测试 326 → 339 全绿；src 行数预算 5000 → 5200（修复增量以复审溯源注释为主，DESIGN §3.7 同步）。
+- 完整台账见 `docs/复审台账.md` 第 21 轮。
+
 ## v0.10.2（稳定性补丁候选，2026-12-09；12-10 复审轮加固）
 
 - **Tokenizer 宿主边界防崩溃**：tool-call arguments 遇到循环引用、BigInt 或其他不可 JSON 序列化值时，安全降级为字符串，不再让 token 估算异常向 turn/end 事件链传播。

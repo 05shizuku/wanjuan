@@ -37,6 +37,9 @@ export class LockManager {
   }
 
   acquire() {
+    // v0.10.3 复审 W22（第 5 轮，三审 P3-5a）：重入守卫——同实例二次 acquire 会经
+    // EEXIST→读到自己的活锁→自我降级只读（生产 wiring 只调一次，库用户可达）
+    if (this.acquired) return this;
     if (!this.dir) { this.readOnly = true; this.reason = 'no-dir'; return this; }
     // v0.9.0-m5.6（第一轮复审 A-P0-1，P0）：数据目录可能尚不存在（新装/新锚定根）——
     // openSync('wx') 对缺失父目录抛 ENOENT，曾被误判为 lock-create-failed → 插件永久只读

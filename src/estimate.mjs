@@ -38,6 +38,20 @@ export class Estimator {
   }
 
   _lookupModel(provider, model) {
+    // v0.10.3 复审 W15（第 4 轮，P3-6）：models 表求值防御——get/ownKeys 双抛 Proxy 的表
+    // 会裸抛穿 estimate()（打断水位链）；与全库宿主边界威胁模型对齐
+    //（store.mjs _sanitize 同类已防御）。抛错回退 unknown-model 兜底口径。
+    try {
+      return this._lookupModelInner(provider, model);
+    } catch {
+      // v0.10.3 复审 W25（第 6 轮，审核采纳）：独立键区分「表本身敌意（双抛 Proxy trap
+      // 抛）」与内层的「单条目形状非法」（bad-model-entry）——混用会让归因失真
+      this._degrade('bad-model-table');
+      return { window: UNKNOWN_WINDOW, output: UNKNOWN_OUTPUT, khatPrior: 1.0 };
+    }
+  }
+
+  _lookupModelInner(provider, model) {
     // 复审 R29（Y2 P2）：原型链防御——provider='__proto__'/'constructor' 时 this.models[p]
     // 取到继承访问器/Object 构造器（truthy），幽灵条目零 degrade 直达水位分母 fail-open；
     // hasOwnProperty 限定 own 属性
@@ -264,11 +278,26 @@ export class Estimator {
     return true;
   }
 
-  estimate(request, { provider, model }) {
+  estimate(request, opts = {}) {
+    // v0.10.3 复审 W14（第 4 轮，P3-5）：opts null 防御（解构 null 曾抛 TypeError，
+    // 对齐 tokenizer.mjs R12 片A P3 范式）
+    const { provider, model } = opts ?? {};
     const info = this._lookupModel(provider, model);
     const counts = {
       text: 0, tool: 0, sys: 0, dev: 0, history_sys: 0, history_dev: 0,
     };
+    // W14：请求形状防御——request null / messages 非数组曾裸 TypeError；messages 为
+    // 字符串时 for...of 迭代字符 → estRaw=0 → fits 恒真（水位失效）且零 degrade。
+    // 非数组按 0 消息计 + degrade 可见化（生产 dsh 恒传 getActiveMessages 数组，不触发）
+    if (!request || !Array.isArray(request.messages)) {
+      this._degrade('bad-request-shape');
+      const calibration0 = this.getCalibrationState(provider, model);
+      return {
+        counts, estRaw: 0, khat: this.getKhat(provider, model), estCal: 0, estFinal: 0,
+        calibrating: calibration0.calibrating, calibrationConfidence: calibration0.confidence,
+        calibrationSamples: calibration0.n, window: info.window, output: info.output,
+      };
+    }
     // P1 修复：countedHistory 移入函数内，每次调用独立
     const countedHistory = new Set();
 

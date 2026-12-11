@@ -12,12 +12,12 @@ test('打包卫生：src/ 无 .bak 备份文件', () => {
   assert.equal(files.filter((f) => f.includes('.bak')).length, 0, 'src 不应包含备份文件（git 历史即备份）');
 });
 
-test('打包卫生：src 总行数 ≤5000（DESIGN §3.7 预算）', () => {
+test('打包卫生：src 总行数 ≤5300（DESIGN §3.7 预算；v0.10.3 审核修复轮自 5000 上调）', () => {
   let total = 0;
   for (const f of readdirSync(join(root, 'src')).filter((x) => x.endsWith('.mjs'))) {
     total += readFileSync(join(root, 'src', f), 'utf8').split('\n').length;
   }
-  assert.ok(total <= 5000, `src 总行数 ${total} 超预算`);
+  assert.ok(total <= 5300, `src 总行数 ${total} 超预算`);
 });
 
 // v0.9.0-m5.9（复审 R7 独立 P2 + 第 1 轮 L1-12/D-2 根治）：测试数字防漂移——

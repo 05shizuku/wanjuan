@@ -103,12 +103,23 @@ export class Diagnoser {
       if (statSync(this.path).size > 5 * 1024 * 1024) {
         const tail = readFileSync(this.path, 'utf8').trim().split('\n').slice(-2000);
         // v0.7.6 P1(C2)：轮转改原子写——裸截断重写的崩溃窗口正是坏行来源
-        const rtmp = this.path + '.tmp';
+        // v0.10.3 复审 W3（第 1 轮）：tmp 唯一化对齐全库范式（store.writeBlock/estimate/
+        // blocks.writeRaw 的 Date.now-pid-rand）——固定名在防御纵深（根锁失效/绕过 dsh 直调）
+        // 下互相截断同一名，撕裂落盘整表回空
+        const rtmp = `${this.path}.tmp-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
         writeFileSync(rtmp, tail.join('\n') + '\n', 'utf8');
         renameSync(rtmp, this.path);
       }
     } catch {}
-    appendFileSync(this.path, JSON.stringify(rec) + '\n', 'utf8');
+    try {
+      appendFileSync(this.path, JSON.stringify(rec) + '\n', 'utf8');
+    } catch (e) {
+      // v0.10.3 复审 W17（第 4 轮，P3-8）：遥测自称「非 durability 数据」却比轮转段更脆
+      //（目录运行期被删/ENOSPC/EPERM 裸抛穿事件链）——丢弃该条并可见化
+      //（recordUsage 消费方对 null 返回安全）
+      try { this.onWarn(`requests.jsonl 写入失败（该条遥测丢弃）：${e?.message ?? e}`); } catch {}
+      return null;
+    }
     return rec;
   }
 

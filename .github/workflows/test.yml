@@ -20,4 +20,6 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci || npm install
-      - run: node --test --test-reporter=spec
+      # v0.10.3 盲区扫描 D2：统一走 npm test 口径（与 package.json scripts / README
+      # Quick Start 一致，脚本日后加参数时 CI 自动跟随）
+      - run: npm test

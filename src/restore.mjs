@@ -9,6 +9,34 @@ export class Restorer {
     this.blocks = blocks;
   }
 
+  // v0.10.3 复审 W11（第 4 轮，P3-2）：file 路径解析提取（越界 + realpath + 存在性）——
+  // file 主分支与双栖块并入共用同一段防线
+  _resolvedRawPath(blockId, rawRef) {
+    const rawPath = join(this.blocks.dir, rawRef || `block.${blockId}.raw.jsonl`);
+    const base = resolve(this.blocks.dir);
+    const prefix = base.endsWith(sep) ? base : base + sep;
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    if (!norm(resolve(rawPath)).startsWith(norm(prefix))) {
+      throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(rawRef).slice(0, 80)}`);
+    }
+    // 复审 R24（外部审核 P2-7）：与 readRaw 同款 realpath 双向核对——数据目录内的
+    // symlink/junction 指向目录外文件时不再绕过越界检查
+    try {
+      const realBase = realpathSync(base);
+      const realBasePrefix = realBase.endsWith(sep) ? realBase : realBase + sep;
+      if (!norm(realpathSync(resolve(rawPath))).startsWith(norm(realBasePrefix))) {
+        throw new BlockError('BAD_RAW_REF', `rawRef 越界（符号链接指向数据目录之外）：${String(rawRef).slice(0, 80)}`);
+      }
+    } catch (e) {
+      if (e instanceof BlockError) throw e;
+      // realpath 失败——交由下方 existsSync/RAW_MISSING 归一
+    }
+    if (!existsSync(rawPath)) {
+      throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${rawPath}），请运行 reconcile`);
+    }
+    return rawPath;
+  }
+
   decompress(blockId, mode = 'context', _path = []) {
     // v0.7.7 P2-1(D)：blockId 白名单——模型可传 ../ 构造路径穿越读目录外文件；
     // 块 id 本来就是 b<数字> 生成，不匹配直接拒绝（在 API 边界拦截，工具层免重复校验）。
@@ -38,11 +66,16 @@ export class Restorer {
     // 复审 R12（片C P3）：children 非数组脏值守卫（手编/损坏账本——字符串 'b2' 长度为 2
     // 曾通过 truthy+length 守卫后 .filter 抛裸 TypeError；search 对 meta 同款已清洗）
     if (Array.isArray(block.children) && block.children.length > 0) {
+      // v0.10.3 复审 W11（第 4 轮，P3-2）：双栖块判定——children 与自身 ids/rawRef 并存
+      //（库 API 允许落盘的混合形态：直调 recordPromote / 手写账本，测试实证合法）。
+      // 此前 children 非空即早退，该块自身折叠的原文经 context 模式永远不可达——
+      // 两个模式都并入自身原文（file 模式路径 / context 模式消息），语义补全。
+      const hasOwnRaw = Array.isArray(block.ids) || !!block.rawRef;
       // v0.7.6 P2(C1)：子块已全部展开过时返回幂等提示，而非递归抛 BLOCK_NOT_FOUND。
       // 复审 R11（片D P3）：全 gone 改返回 null——递归内调用方 skip（字符串提示与
       // file 模式真路径混流曾污染路径数组），顶层由 dsh 工具转提示文案
       const gone = block.children.filter((c) => !this.ledger.getBlock(c));
-      if (gone.length === block.children.length) {
+      if (gone.length === block.children.length && !hasOwnRaw) {
         return null;
       }
       // v0.9.0-m5.6（复审 C-P1-4，P1）：file 模式子块返回的是路径字符串——旧代码
@@ -56,6 +89,7 @@ export class Restorer {
           else if (typeof r === 'string') paths.push(r);
           // null（子父块全 gone）静默 skip
         }
+        if (hasOwnRaw) paths.push(this._resolvedRawPath(blockId, block.rawRef));
         return paths;
       }
       const allMsgs = [];
@@ -67,6 +101,10 @@ export class Restorer {
         // 字符串，spread 拆成单字符混入消息流直达模型；null（子父块全 gone）静默 skip
         if (typeof r === 'string' || r === null) continue;
         allMsgs.push(...r);
+      }
+      // W11：双栖块自身原文并入（context 模式原文可达语义补全；file 分支已提前 return）
+      if (hasOwnRaw) {
+        allMsgs.push(...this.blocks.readRaw(blockId, block.rawRef || undefined));
       }
       // v0.6.25：聚合后按 seq 升序——子块各自有序不代表拼接有序
       return allMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
@@ -87,34 +125,8 @@ export class Restorer {
       // 按 seq 升序返回——readRaw 按写入顺序读出，模型必须看到时间线连贯的历史
       return rawMsgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
     } else if (mode === 'file') {
-      // 修：rawRef 是文件名（block.b1.raw.jsonl），正确路径在 blocks.dir 下。
-      // 复审 R11（片D P2-1）：file 模式同 readRaw 的 R15-P3-3 越界校验——context 模式
-      // 经 readRaw 有防线，file 模式直返路径曾绕过（同防线家族漏网）
-      const rawPath = join(this.blocks.dir, block.rawRef || `block.${blockId}.raw.jsonl`);
-      const base = resolve(this.blocks.dir);
-      const prefix = base.endsWith(sep) ? base : base + sep;
-      const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
-      if (!norm(resolve(rawPath)).startsWith(norm(prefix))) {
-        throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(block.rawRef).slice(0, 80)}`);
-      }
-      // 复审 R24（外部审核 P2-7）：与 readRaw 同款 realpath 双向核对——数据目录内的
-      // symlink/junction 指向目录外文件时不再绕过越界检查
-      try {
-        const realBase = realpathSync(base);
-        const realBasePrefix = realBase.endsWith(sep) ? realBase : realBase + sep;
-        if (!norm(realpathSync(resolve(rawPath))).startsWith(norm(realBasePrefix))) {
-          throw new BlockError('BAD_RAW_REF', `rawRef 越界（符号链接指向数据目录之外）：${String(block.rawRef).slice(0, 80)}`);
-        }
-      } catch (e) {
-        if (e instanceof BlockError) throw e;
-        // realpath 失败——交由下方 existsSync/RAW_MISSING 归一
-      }
-      // 复审 R11（片E2a P3）：与 readRaw 的 RAW_MISSING 检查对齐——file 模式对已删除
-      // 的 raw 不再静默返回死路径（模型需多一轮失败调用且得不到 reconcile 指引）
-      if (!existsSync(rawPath)) {
-        throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${rawPath}），请运行 reconcile`);
-      }
-      return rawPath;
+      // v0.10.3 复审 W11：路径解析提取到 _resolvedRawPath（越界 + realpath + 存在性防线不变）
+      return this._resolvedRawPath(blockId, block.rawRef);
     }
   }
 
@@ -136,9 +148,12 @@ export class Restorer {
       if (!r) continue;
       if (m.ev.content === undefined) {
         needed += 1;
-        // 复审 R11（片D P3）：content 类型守卫——raw 行 content 非字符串（数字/null/对象）
-        // 不回灌（下游按字符串消费）
-        if (typeof r.content === 'string') { m.ev.content = r.content; filled += 1; }
+        // v0.10.3 复审 W31（第 7 批端到端冒烟 P2）：结构化 content 放行——原字符串硬守卫
+        // 与入账路径矛盾（recordOne 直存宿主 content，宿主主形态恰为 ContentBlock[]），
+        // 数组型消息 unfold 后 content 永不回灌、重启即三无 stub。非 null/undefined 原样
+        // 回灌（数组/对象/字符串与入账形态一致；下游 extractText/mut 比较均已支持）。
+        // null（显式）/undefined 不回灌（避免与「缺失」语义混淆）。
+        if (r.content !== null && r.content !== undefined) { m.ev.content = r.content; filled += 1; }
       }
       if (m.ev.cls === undefined && typeof r.cls === 'string') m.ev.cls = r.cls;
       if (m.ev.gen === undefined && Number.isFinite(r.gen)) m.ev.gen = r.gen;

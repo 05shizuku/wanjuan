@@ -4,7 +4,11 @@ import { join } from 'node:path';
 
 // v0.8.5 P2-13：canonical/hashCanonical 已删（snapshot 死代码的伴生，仅测试用过）
 
-const SEG_RE = /^ledger\.(\d{4})\.jsonl$/;
+// v0.10.3 复审 W1（第 1 轮）：段号 4 位下限而非恰好 4 位——_segPath 用 padStart(4)，
+// 第 10000 卷起文件名合法变为 ledger.10000.jsonl（5 位），旧正则不匹配 → 构造期
+// _syncSegIndex 回落旧段号、replay 静默丢卷、compact 归档遗漏（三处同源）。触发需
+// 1TB 账本（极端），但修复成本一行且属正确性硬化。
+const SEG_RE = /^ledger\.(\d{4,})\.jsonl$/;
 
 // 复审 R7/R8：骨架与消毒日志共用的安全字符串化——属性求值以 thunk 形式进 try
 //（求值本身可能抛：get-trap Proxy），undefined/null 透传，其余 String()（Symbol 走
@@ -47,7 +51,10 @@ export class Store {
   _syncSegIndex() {
     this._segSize = undefined; // v0.9.0：卷索引变化（构造/compact/rotate 后）→ 段大小缓存失效
     // v0.9.0-m5.6（复审 C-P0-1）：只读实例 + 目录缺失时兜底为空（审计不建目录）
-    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort() : [];
+    // v0.10.3 复审 W1：数值排序——段号 ≥10000（5 位）后字典序（'1'<'9'）会把
+    // ledger.10000.jsonl 排在 ledger.9999.jsonl 之前，取尾即取错最大段号
+    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f))
+      .sort((a, b) => Number(a.match(SEG_RE)[1]) - Number(b.match(SEG_RE)[1])) : [];
     this.segIndex = files.length === 0 ? 1 : Number(files[files.length - 1].match(SEG_RE)[1]);
   }
 
@@ -98,13 +105,23 @@ export class Store {
       const out = {};
       for (const k of Object.keys(value)) {
         let v;
-        try { v = value[k]; } catch { out[k] = '[unreadable]'; continue; }
-        out[k] = this._sanitize(v, depth + 1, seen);
+        try { v = value[k]; } catch { this._setSanitizedKey(out, k, '[unreadable]'); continue; }
+        this._setSanitizedKey(out, k, this._sanitize(v, depth + 1, seen));
       }
       return out;
     } finally {
       seen.delete(value);
     }
+  }
+
+  // v0.10.3 复审 W13（第 4 轮，P3-4）：own '__proto__' 键经普通赋值触发原型 setter
+  //（原始值静默丢失/对象改写原型）——首试 JSON.stringify 路径保留该键而消毒路径丢失，
+  // 内存/盘表示分叉。defineProperty 写自有属性对齐首试表示。
+  _setSanitizedKey(obj, k, v) {
+    if (k === '__proto__') {
+      try { Object.defineProperty(obj, k, { value: v, enumerable: true, writable: true, configurable: true }); return; } catch { return; }
+    }
+    obj[k] = v;
   }
 
   append(ev) {
@@ -187,7 +204,9 @@ export class Store {
   // 坏行跳过不拖垮账本；首次发现坏行 warn 一次，让运维知道
   replay() {
     // v0.9.0-m5.6：只读实例 + 目录缺失时返回空集（与 _syncSegIndex 同款守卫）
-    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f)).sort() : [];
+    // v0.10.3 复审 W1：数值排序对齐 _syncSegIndex（≥5 位段号字典序错乱会打乱重放顺序）
+    const files = existsSync(this.dir) ? readdirSync(this.dir).filter((f) => SEG_RE.test(f))
+      .sort((a, b) => Number(a.match(SEG_RE)[1]) - Number(b.match(SEG_RE)[1])) : [];
     const events = [];
     this.degraded = []; // v0.6.19：每次 replay 重置（此前坏行记录跨次累积膨胀）
     for (const f of files) {
@@ -270,16 +289,28 @@ export class Store {
     }
     // v0.8.3 R1a（故障注入 F2）：裸 writeFileSync 撕裂即半截 JSON——readBlockMeta 抛错、
     // search 静默吞块。与 writeRaw 同款：tmp+fsync+rename。
+    // v0.10.3 复审 W12（第 4 轮，P3-3）：失败路径补 tmp 清理（对齐 blocks.writeRaw 的
+    // writeFailed+finally 范式）——ENOSPC/EPERM 残留曾依赖重启清扫兜底
     const target = join(this.dir, `block.${id}.json`);
     const tmp = join(this.dir, `block.${id}.json.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     const fd = openSync(tmp, 'w');
+    let writeFailed = false;
     try {
       writeFileSync(fd, text, 'utf8');
       fsyncSync(fd);
+    } catch (e) {
+      writeFailed = true;
+      throw e;
     } finally {
-      closeSync(fd);
+      try { closeSync(fd); } catch {}
+      if (writeFailed) { try { unlinkSync(tmp); } catch {} }
     }
-    renameSync(tmp, target);
+    try {
+      renameSync(tmp, target);
+    } catch (e) {
+      try { unlinkSync(tmp); } catch {}
+      throw e;
+    }
     return bytes;
   }
 
@@ -315,16 +346,28 @@ export class Store {
     }
     // v0.7.6 P0-1(C2)：原子重写——裸 writeFileSync 先截断后写，崩溃撕裂即账本损坏，
     // 默认 100MB 单卷下 archive 为空、无副本可恢复。与 writeRaw 同款：tmp+fsync+rename。
+    // v0.10.3 复审 W26（第 6 轮，审核采纳）：失败路径补 tmp 清理（与 writeBlock W12 同族
+    // 收口）——ENOSPC/EPERM 残留曾依赖重启清扫兜底
     const target = this._segPath(0);
     const tmp = join(this.dir, `ledger.0000.jsonl.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
     const fd = openSync(tmp, 'w');
+    let compactWriteFailed = false;
     try {
       writeFileSync(fd, body, 'utf8');
       fsyncSync(fd);
+    } catch (e) {
+      compactWriteFailed = true;
+      throw e;
     } finally {
-      closeSync(fd);
+      try { closeSync(fd); } catch {}
+      if (compactWriteFailed) { try { unlinkSync(tmp); } catch {} }
     }
-    renameSync(tmp, target);
+    try {
+      renameSync(tmp, target);
+    } catch (e) {
+      try { unlinkSync(tmp); } catch {}
+      throw e;
+    }
     // v0.6.15 P0-6：每次压缩独立时间戳子目录——Windows renameSync 目标存在即抛
     // EEXIST，旧方案二次压缩必现并无限失败循环；新方案重名根除，且各次归档互不混淆
     // v0.9.0-m5.6（复审 B-P2-3）：目录名加 pid+单调序号——同毫秒两次 compact 在 Windows
@@ -332,7 +375,9 @@ export class Store {
     const adir = join(this.dir, 'archive', `${Date.now()}-${process.pid}-${(++Store._compactSeq)}`);
     if (!existsSync(adir)) mkdirSync(adir, { recursive: true });
     // v0.8.0 增量①（复审冻结项）：归档顺序不能依赖 readdir 的隐式字母序（NTFS 惯例而非契约）
-    for (const f of readdirSync(this.dir).filter((x) => SEG_RE.test(x) && x !== 'ledger.0000.jsonl').sort()) {
+    // v0.10.3 复审 W1：数值排序——≥5 位段号后字典序会把 ledger.10000.jsonl 排在 9999 前
+    for (const f of readdirSync(this.dir).filter((x) => SEG_RE.test(x) && x !== 'ledger.0000.jsonl')
+      .sort((a, b) => Number(a.match(SEG_RE)[1]) - Number(b.match(SEG_RE)[1]))) {
       renameSync(join(this.dir, f), join(adir, f));
     }
     this._syncSegIndex();

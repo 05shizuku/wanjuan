@@ -228,6 +228,10 @@ export class Ledger {
         const child = this.blocks.get(c);
         if (child) child.promotedInto = ev.parent;
       }
+    } else {
+      // v0.10.3 复审 W19（第 4 轮）：未知事件类型可见化——重放/归并静默忽略曾是
+      // 可观测性盲区（事件词汇表固定：msg/mut/fold/unfold/evict/promote）
+      this._degrade('unknown-event-kind');
     }
   }
 
@@ -243,9 +247,17 @@ export class Ledger {
     // v0.9.0-m5.6 复审 R-P3-9：非数值/负 tok 钳 0——NaN、字符串不再入账（月报「共 NaN tok」残面）
     // 复审 R11（片A2 P3）：at 同款钳制——字符串/NaN at 直通会让 getActiveMessages 排序
     // (at??0) 相减得 NaN 时间序退化（v0.6.34 同类风险）
-    const ev = { k: 'msg', id, at: Number.isFinite(at) ? at : 0, bytes, tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen };
+    // v0.10.3 复审 W2（第 1 轮）：bytes 同款钳制补齐（tok/at 已钳，bytes 是漏网变体）——
+    // msg 事件按 DESIGN schema 恒带 bytes（签名默认 bytes=0，省略即 0），NaN/负值钳 0
+    const ev = {
+      k: 'msg', id, at: Number.isFinite(at) ? at : 0,
+      bytes: Number.isFinite(bytes) && bytes >= 0 ? bytes : 0,
+      tok: Number.isFinite(tok) && tok >= 0 ? tok : 0, cls, gen,
+    };
     if (content !== undefined) ev.content = content;
-    if (seq !== undefined) ev.seq = seq;  // M3.5：宿主会话日志序号，用于 compactRegion 区间映射
+    // v0.10.3 复审 W16（第 4 轮，P3-7）：seq 同款钳制（at/tok/bytes 已钳的漏网轴）——
+    // 非有限 seq 落盘会让排序比较器得 NaN（时间序退化）；seq=0 合法
+    if (Number.isFinite(seq)) ev.seq = seq;  // M3.5：宿主会话日志序号，用于 compactRegion 区间映射
     // v0.10.2 复审 P2-2：_apply 消费 append 返回值——消毒路径下是可序列化副本（内存/盘一致）
     const stored = this.store.append(ev);
     this._apply(stored);
@@ -259,7 +271,15 @@ export class Ledger {
     // 会把内容写进不可见记录上（宿主以为改了生效消息），语义三态不一。
     if (m.status !== 'active') throw new InvariantError('归属唯一', `mut 目标消息 ${id} 状态为 ${m.status}（非 active），拒绝突变`);
     // v0.9.0-m5.8 复审 R2-P3-4：与 recordMsg 对称钳制——mut 的 tok 非数值/负值不再直通落盘
-    const ev = { k: 'mut', id, at, bytes, content, ...(tok !== undefined ? { tok: Number.isFinite(tok) && tok >= 0 ? tok : 0 } : {}) };
+    // v0.10.3 复审 W2：at/bytes 同款钳制补齐（recordMsg 侧已钳，mut 侧漏网）——
+    // at 非法回退当前时刻（与默认参数语义一致）；bytes 非法钳 0，undefined 保持丢键
+    const ev = {
+      k: 'mut', id,
+      at: Number.isFinite(at) ? at : Date.now(),
+      ...(bytes !== undefined ? { bytes: Number.isFinite(bytes) && bytes >= 0 ? bytes : 0 } : {}),
+      content,
+      ...(tok !== undefined ? { tok: Number.isFinite(tok) && tok >= 0 ? tok : 0 } : {}),
+    };
     const stored = this.store.append(ev); // v0.10.2 复审 P2-2：消毒副本
     this._apply(stored);
     return stored;
@@ -373,6 +393,12 @@ export class Ledger {
   }
 
   recordPromote({ parent, children, srcTok, sumTok, tier }) {
+    // v0.10.3 复审 W10（第 4 轮，P3-1）：parent 类型校验——undefined parent 直通会让
+    // JSON.stringify 丢键 → 重放 blocks.set(undefined) 幽灵父块（与 recordFold block 校验
+    // 的 B-P2-1 范式对齐）
+    if (typeof parent !== 'string' || !parent) {
+      throw new InvariantError('归属唯一', `promote 的 parent 非法（须为非空字符串）：${String(parent)}`);
+    }
     if (!Array.isArray(children) || children.length === 0) {
       throw new InvariantError('归属唯一', `promote ${parent} 缺少子块`);
     }
@@ -383,6 +409,30 @@ export class Ledger {
     // 复审 R11（片A2 P3）：children 块存在校验——悬空引用静默落盘（_apply 跳过无 degrade）
     for (const cId of children) {
       if (!this.blocks.has(cId)) throw new InvariantError('归属唯一', `promote ${parent} 的子块 ${cId} 不存在（须先折叠）`);
+    }
+    // W10：环防护——自环（children 含 parent）与双向祖先链环（parent 在 child 的祖先链上，
+    // 或 child 在 parent 的祖先链上——后者经 B2 报告 P3-1 复现场景实测补齐：promote 环
+    // 两个方向都可能）；环状 promote 会让 getLeafBlocks 永久隐藏整棵子树且 search 跳过
+    for (const cId of children) {
+      if (cId === parent) throw new InvariantError('归属唯一', `promote ${parent} 的 children 含自身`);
+      // 正向：child 的 promotedInto 祖先链遇 parent
+      let cur = this.blocks.get(cId);
+      const seen = new Set();
+      while (cur?.promotedInto) {
+        if (cur.promotedInto === parent) throw new InvariantError('归属唯一', `promote ${parent} 会形成环：子块 ${cId} 的祖先链已含 ${parent}`);
+        if (seen.has(cur.promotedInto)) break; // 既有环不再深入（assertInvariants 会捕获）
+        seen.add(cur.promotedInto);
+        cur = this.blocks.get(cur.promotedInto);
+      }
+      // 反向：parent 的 promotedInto 祖先链遇该 child
+      cur = this.blocks.get(parent);
+      const seenRev = new Set();
+      while (cur?.promotedInto) {
+        if (cur.promotedInto === cId) throw new InvariantError('归属唯一', `promote ${parent} 会形成环：父块 ${parent} 的祖先链已含 ${cId}`);
+        if (seenRev.has(cur.promotedInto)) break;
+        seenRev.add(cur.promotedInto);
+        cur = this.blocks.get(cur.promotedInto);
+      }
     }
     // 时间锚：所有 children 的 atRange 并集
     let atMin = Infinity, atMax = -Infinity;
@@ -422,11 +472,23 @@ export class Ledger {
     // folded 消息在极简流中必须有 ids 载体——否则重放区间扫描只标记已存在消息，被丢弃的
     // folded 消息永久蒸发（unfold 计 0 不可恢复）。从内存 folded 状态重建 id 集合。
     const idsByBlock = new Map();
+    // v0.10.3 复审 W9（第 4 轮，P2）：stubs/atRange 同款内存重建——ids 有重建而 stubs 只
+    // 透传 b.stubs（旧格式 fold / 同块多 fold 混合态下只是子集），压缩重放后缺失成员物化
+    // 三无 stub（m5.8 根修⑥宣称根治的「月报/锚点/指纹对 stub 失明」整类问题回退）。
+    // folded 消息 m.ev 即折叠时刻事实（mut 只达 active，fold 后不可变），可作权威重建源。
+    const stubsByBlock = new Map();
     for (const m of this.messages.values()) {
       if (m.status !== 'folded' || !m.blockId) continue;
       let bucket = idsByBlock.get(m.blockId);
       if (!bucket) { bucket = []; idsByBlock.set(m.blockId, bucket); }
       bucket.push(m.ev.id);
+      let sb = stubsByBlock.get(m.blockId);
+      if (!sb) { sb = new Map(); stubsByBlock.set(m.blockId, sb); }
+      const stub = { id: m.ev.id };
+      if (Number.isFinite(m.ev.tok) && m.ev.tok > 0) stub.tok = m.ev.tok;
+      if (Number.isFinite(m.ev.at) && m.ev.at > 0) stub.at = m.ev.at;
+      if (Number.isFinite(m.ev.seq)) stub.seq = m.ev.seq;
+      sb.set(m.ev.id, stub);
       if (typeof m.ev.seq !== 'number') continue;
       const cur = spanByBlock.get(m.blockId);
       if (!cur) spanByBlock.set(m.blockId, [m.ev.seq, m.ev.seq]);
@@ -445,13 +507,42 @@ export class Ledger {
       const ids = b.ids
         ? (rebuilt && rebuilt.length > 0 ? [...new Set([...b.ids, ...rebuilt])] : b.ids)
         : (rebuilt && rebuilt.length > 0 ? rebuilt : undefined);
+      // W9：b.stubs 与内存重建按 id 合并（内存值优先——后 set 覆盖）；与 compress 侧
+      // 2 万条保险丝同域：超大块跳过重建（字节防膨胀，行数才是重放成本主导）
+      const memStubs = stubsByBlock.get(b.id);
+      let stubsOut = null;
+      if (memStubs && memStubs.size > 0 && memStubs.size <= 20_000) {
+        const merged = new Map();
+        if (Array.isArray(b.stubs)) for (const s of b.stubs) { if (s && typeof s.id === 'string') merged.set(s.id, s); }
+        for (const s of memStubs.values()) merged.set(s.id, s);
+        stubsOut = [...merged.values()];
+      } else if (Array.isArray(b.stubs) && b.stubs.length > 0) {
+        stubsOut = b.stubs;
+        // W21（第 5 轮，三审 P3-3）：超大块回退陈旧子集时与 compress 侧保险丝同口径
+        // 可见化——重放后部分成员将物化三无 stub，零信号会让该形态无法归因
+        this._degrade('stub-snapshot-skipped');
+      }
+      // W9：atRange 永久 null 的旧格式块从内存 at 并集回填（时间锚恢复）
+      let atRangeOut = b.atRange ?? null;
+      if (!atRangeOut && memStubs && memStubs.size > 0 && memStubs.size <= 20_000) {
+        let lo = Infinity, hi = -Infinity;
+        for (const s of memStubs.values()) { if (Number.isFinite(s.at) && s.at > 0) { if (s.at < lo) lo = s.at; if (s.at > hi) hi = s.at; } }
+        if (lo !== Infinity) atRangeOut = [lo, hi];
+      }
       out.push({ k: 'fold', block: b.id, tier: b.tier, range: b.range, srcTok: b.srcTok, sumTok: b.sumTok, rawRef: b.rawRef,
-        ...(ids && ids.length > 0 ? { ids } : {}), ...(b.stubs ? { stubs: b.stubs } : {}), ...(span ? { seqSpan: span } : {}), ...(b.atRange ? { atRange: b.atRange } : {}), ...(b.note ? { note: b.note } : {}) });
+        ...(ids && ids.length > 0 ? { ids } : {}), ...(stubsOut && stubsOut.length > 0 ? { stubs: stubsOut } : {}), ...(span ? { seqSpan: span } : {}), ...(atRangeOut ? { atRange: atRangeOut } : {}), ...(b.note ? { note: b.note } : {}) });
     }
     if (evictedIds.length > 0) out.push({ k: 'evict', ids: evictedIds }); // v0.7.9 N-1：驱逐状态随流恢复
     for (const b of this.blocks.values()) {
       if (b.children && b.children.length > 0) {
-        out.push({ k: 'promote', parent: b.id, children: b.children, srcTok: b.srcTok, sumTok: b.sumTok, tier: b.tier,
+        // v0.10.3 复审 W29（第 7 轮，红队推翻「重提升无消费方偏差」裁决）：换父/ unfold
+        // 后旧父 children 残留死引用（_apply promote 只写 child.promotedInto 不清旧父），
+        // 原样发射会让重放把子块重新挂回旧父——实测 getLeafBlocks/search/leafTok 五消费
+        // 方两侧漂移 + 水位守恒破坏。按内存终态过滤：只保留 promotedInto 仍指向本块的
+        // 子块（事件=终态快照语义）；过滤后为空则该 promote 事件不输出。
+        const liveChildren = b.children.filter((c) => this.blocks.get(c)?.promotedInto === b.id);
+        if (liveChildren.length === 0) continue;
+        out.push({ k: 'promote', parent: b.id, children: liveChildren, srcTok: b.srcTok, sumTok: b.sumTok, tier: b.tier,
           ...(b.atRange ? { atRange: b.atRange } : {}) });
       }
     }
@@ -524,6 +615,31 @@ export class Ledger {
     for (const b of this.blocks.values()) {
       if (b.children && b.children.length > 0) continue;
       if (!b.rawRef) throw new InvariantError('原文可达', `块 ${b.id} 缺 rawRef`);
+    }
+
+    // v0.10.3 复审 W10（第 4 轮，P3-1）：promote 环检测——promotedInto 链上重复访问即
+    // 层级损坏（手编/损坏账本重放可零 degrade 收敛到环）；环会让 getLeafBlocks 永久
+    // 隐藏整棵子树（leafTok 少计）且 search 跳过，直到 wj_decompress 才 PROMOTE_CYCLE
+    for (const b of this.blocks.values()) {
+      const seen = new Set([b.id]);
+      let cur = b;
+      while (cur?.promotedInto) {
+        if (seen.has(cur.promotedInto)) {
+          throw new InvariantError('归属唯一', `promote 层级含环：${[...seen, cur.promotedInto].join('→')}——账本损坏，请检查 promote 事件`);
+        }
+        seen.add(cur.promotedInto);
+        cur = this.blocks.get(cur.promotedInto);
+      }
+    }
+
+    // v0.10.3 复审 W29（第 7 轮，红队裁决 1 推翻后附带）：children 死引用检测——
+    // 换父（recordPromote 重入）后旧父 children 残留已改挂他块的子块引用，内存态
+    // getLeafBlocks/search/leafTok 即已漂移（不待压缩）；生产 dsh 不调 recordPromote，
+    // 触发面为库用户直调 + 手写账本，loud 让 full-audit 可见
+    for (const b of this.blocks.values()) {
+      if (Array.isArray(b.children) && b.children.some((c) => this.blocks.get(c)?.promotedInto !== b.id)) {
+        throw new InvariantError('归属唯一', `块 ${b.id} 的 children 含死引用（子块已改挂他块或无 promotedInto）——层级元数据与子块终态不一致，请检查 promote 事件`);
+      }
     }
 
     return { activeTok, leafTok, totalTok, blocks: this.blocks.size, messages: this.messages.size };
