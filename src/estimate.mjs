@@ -149,8 +149,14 @@ export class Estimator {
         this.calib = shared;
         return;
       }
+      // 复审 R24（外部审核 S1 P2）：瞬时读失败（EBUSY/EPERM——杀软/索引器独占锁）
+      // 不再把空 Map 注册进 _sharedCalibs——曾传染全进程（后续实例 117 行短路引用
+      // 空 Map 零信号）且落盘时以空内存覆盖盘上完好校准（n=20→n=1 持久化损毁）。
+      // 不注册：本实例先用临时 Map（先验兜底），后续实例重试读盘可自愈
       this._degrade('calib-unreadable');
       this._warn(`k̂ 校准文件不可读（先验兜底）: ${e?.message ?? e}`); // v0.9.0-m5.6：静默吞改为 loud
+      this.calib = shared;
+      return;
     }
     _sharedCalibs.set(path, shared);
     this.calib = shared;
@@ -213,7 +219,10 @@ export class Estimator {
       try {
         const obj = { version: 1, records: {} }; // v0.9.0-m5.11（B-P1-1）：wrapped 格式落盘（version 为迁移入口）
         // R13-P3-6：跨会话并发落盘合并——先并入盘上他会话的新样本（本会话内存不含的键），
-        // 再以本会话内存覆盖同键（内存更新鲜），消除「最后写者视图」丢样本
+        // 再以本会话内存覆盖同键（内存更新鲜），消除「最后写者视图」丢样本。
+        // 复审 R24（外部审核 S1 P2）修正：同键合并改按 n 优胜——「内存更新鲜」假设在
+        // attach 瞬时读失败（本实例空 Map）或跨进程时钟差下不成立，曾把盘上 n=20 覆盖
+        // 回 n=1（持久化损毁）；n 大者保留（EMA 状态不可算术合并，样本多者信息量大）
         try {
           const disk = JSON.parse(readFileSync(this.calibFile, 'utf8'));
           const src = (disk && typeof disk === 'object' && disk.records && typeof disk.records === 'object') ? disk.records : disk;
@@ -221,10 +230,17 @@ export class Estimator {
             // 复审 R11（片C2 ②）：并入前套用 attach 同款形状/域校验——坏条目不再原样
             // 抄回永不清除（读侧 attach 校验自愈仍保留，双保险）
             if (v && typeof v === 'object' && Number.isFinite(v.khatObserved) && v.khatObserved >= 0.5 && v.khatObserved <= 5.0
-              && Number.isInteger(v.n) && v.n >= 0) obj.records[k] = v;
+              && Number.isInteger(v.n) && v.n >= 0) {
+              const mine = this.calib.get(k);
+              obj.records[k] = (mine && Number.isInteger(mine.n) && mine.n >= v.n) ? mine : v;
+            }
           }
         } catch {}
-        for (const [k, v] of this.calib) obj.records[k] = v;
+        // 复审 R24（外部审核 S1 P2）：内存条目同样按 n 优胜——仅 n ≥ 盘上时覆盖
+        for (const [k, v] of this.calib) {
+          const diskRec = obj.records[k];
+          obj.records[k] = (diskRec && Number.isInteger(diskRec.n) && diskRec.n >= v.n) ? diskRec : v;
+        }
         // 复审 R9（片A P2-1）：tmp 名唯一化——对齐 store.writeBlock 范式
         //（Date.now-pid-rand）。固定名在多写者（防御纵深：根锁理论上挡住跨进程，
         // 同进程同步串行无竞态）下互相截断同一名，撕裂落盘整表回先验

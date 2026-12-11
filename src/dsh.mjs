@@ -61,7 +61,9 @@ export function normalizeUsage(usage) { // v0.7.7：导出供形态表测试
     if (s === '') return NaN; // R11（片B1 P3）：空白字符串不再静默归 0
     const n = Number(s);
     // 复审 R11（片B1 P3）：负值拒绝（token 数不可为负——负值直通会让水位分子为负）
-    if (!Number.isFinite(n) || n < 0) return NaN;
+    // 复审 R24（外部审核 S3 P3）：上限 1e9——1e21 级畸形 usage 曾直达 emergency
+    // 全量折叠且 baseline 吸收持久化（token 数合理上限之外即形态垃圾）
+    if (!Number.isFinite(n) || n < 0 || n > 1e9) return NaN;
     return n;
   };
   if (usage.inputTokens !== undefined) {
@@ -883,9 +885,17 @@ export function apply(ctx, config = {}) {
         // 下行保持 min 即时收敛，上行改慢速 EMA（10%/次）自愈。
         const rawGap = u.input - est.estRaw;
         const prev = plugin._sessionBaseline?.get(sessionId);
+        // 复审 R24（外部审核 S2 P3）：baseline 补模型维度——旧模型测得的结构性开销被
+        // 新模型沿用时，残差污染新模型 k̂ 校准至钳顶 5.0 并持久化跨会话传播（estFinal
+        // 虚高 120% 复现实证）。模型变化即重置基线（新模型冷启动重新吸收）
+        if (prev && prev.modelKey && prev.modelKey !== `${provider ?? ''}/${model ?? ''}`) {
+          plugin._sessionBaseline.delete(sessionId);
+        }
+        const prevFresh = plugin._sessionBaseline?.get(sessionId);
+        if (prevFresh) prevFresh.modelKey = `${provider ?? ''}/${model ?? ''}`;
         if (rawGap > 0) {
           if (!prev || rawGap < prev.baseline) {
-            plugin._sessionBaseline.set(sessionId, { baseline: rawGap, t: Date.now() });
+            plugin._sessionBaseline.set(sessionId, { baseline: rawGap, t: Date.now(), modelKey: `${provider ?? ''}/${model ?? ''}` });
           } else if (rawGap > prev.baseline) {
             prev.baseline = prev.baseline + (rawGap - prev.baseline) * 0.1;
             prev.t = Date.now();
@@ -971,7 +981,7 @@ export function apply(ctx, config = {}) {
     // （复审 R11：移到 _lastRealInput 更新之后，持久化值不再滞后一条）
     try {
       const nowTs = Date.now();
-      if (sessionId && !plugin.readOnly && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
+      if (sessionId && !plugin.readOnly && nowTs >= (plugin._calibSavedAt?.get(sessionId) ?? 0) && nowTs - (plugin._calibSavedAt?.get(sessionId) ?? 0) > 60 * 1000) {
         const sdir = plugin.getOrCreate(sessionId)?.sid;
         if (sdir) {
           const ct = join(sdir, 'calib.json.tmp');
@@ -1004,7 +1014,12 @@ export function apply(ctx, config = {}) {
   const _windowCache = new Map(); // key -> { w, at }（解析失败不缓存 w，下次重试）
   const mergeLearned = (wj, provider, model, info) => {
     try {
-      const models = wj.estimator.models;
+      // 复审 R24（外部审核 S1 P3）：克隆后写——dsh 路径 createWanjuan 未传 models 时
+      // wj.estimator.models 是 index 模块级单例 DEFAULT_MODELS，直接写曾永久改写全局
+      // 常量并跨数据目录实例串数据（dir2 的 learned 值泄漏进 dir1 的 estimator）
+      const models = wj.estimator.models === DEFAULT_MODELS
+        ? (wj.estimator.models = { ...DEFAULT_MODELS })
+        : wj.estimator.models;
       const p = (models[provider] ??= {});
       p[model] = {
         ...p[model],
@@ -1081,6 +1096,13 @@ export function apply(ctx, config = {}) {
     // v0.6.20：sid 由发起方锁定——异步回调完成时 _currentSessionId 可能已切换，
     // 猜当前会话会把 A 的状态写进 B 的 host-bridge.json（竞态推演属实）
     if (!blockId || !plugin.dir || plugin.readOnly) return; // v0.8.0：只读实例不持久化桥接状态
+    if (status === 'ok' && sid) {
+      // 复审 R24（外部审核 S3 P2）：桥接成功 = 宿主上下文真实收缩——旧真实观测
+      //（度量折叠前上下文）从此失真，30min 窗内连环 emergency 白折（复现：真实 58%
+      // 仍每 turn 强折 5 条）与「建议开新会话」误导告警的根因。失效让水位回账面口径
+      //（折叠后 estRaw 已降，账面即真实）
+      plugin._lastRealInput?.delete(sid);
+    }
     try {
       const srec = plugin.getOrCreate(sid ?? 'default');
       const rec = { status, at: Date.now(), ...(error ? { error: String(error).slice(0, 200) } : {}) };
@@ -1713,7 +1735,9 @@ export function apply(ctx, config = {}) {
         // 且宿主自身压缩是真实溢出的最后防线（wanjuan 强折只是助手，不是唯一防线）。
         try {
           const real = plugin._lastRealInput?.get(sessionId);
-          if (real && Date.now() - real.t < 30 * 60 * 1000 && Number.isFinite(real.input) && real.input > 0) {
+          // 复审 R24（外部审核 S3 P3）：时钟回拨负差值不设防——real.t 落在未来时旧观测
+          // 被无限期采信（age >= 0 下界，与 classifyMiss 同族）
+          if (real && Date.now() >= real.t && Date.now() - real.t < 30 * 60 * 1000 && Number.isFinite(real.input) && real.input > 0) {
             // 复审 R24（外部审核 P1-3）：真实 input 是「上一次请求」的观测——观测之后
             // 新增的消息（assistant 输出/工具结果）不在其中，单 turn 涌入巨量输出时
             // 低估一轮致折叠过晚（源注释自认的已知残差）。加算观测 seq 之后新增 active
@@ -1722,7 +1746,9 @@ export function apply(ctx, config = {}) {
             if (Number.isFinite(real.seq)) {
               try {
                 for (const m of wj.ledger.getActiveMessages()) {
-                  if ((m.seq ?? 0) > real.seq) extraTok += (m.tok ?? 0);
+                  // 复审 R24（外部审核 S3 P3）：>= 含观测对应的 assistant 消息自身——
+                  // 其输出 tok 是下一请求输入的一部分（严格 > 曾漏加算长输出一轮）
+                  if ((m.seq ?? 0) >= real.seq) extraTok += (m.tok ?? 0);
                 }
               } catch {}
             }
