@@ -1541,10 +1541,12 @@ test('v0.6.31：水位止血——clipped-k̂ 虚高被真实 input 纠偏，不
         data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: 4750 } });
     }
     // ③ turn/end：v0.7 水位 = (estFinal + baseline)/usable ≈ (210K + 616K)/992K ≈ 83%——
-    // 强折线（95%）不触发；nudge 线（80%）触发但二次确认（真实 62% < 80%）拦截
+    // 强折线（95%）不触发；nudge 线（80%）触发但二次确认（真实 62% < 80%）拦截。
+    // 复审 R24（外部审核 P1-3）语义变更：真实 input 加算观测后新增消息（42 条×4750≈200K）
+    // → 真实 ≈82% ≥80%——两口径收敛，nudge 正确产出（旧 62% 是低估）；强折仍不触发
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 9, reason: { kind: 'completed' } } });
-    assert.equal(ctx._wj.getOrCreate('s1').wj.ledger.blocks.size, 0, '真实 62% 不应被假水位骗折（Day-1 回归）');
-    assert.equal(ctx._wj._pendingNudge.size, 0, '真实 62% < 80%：nudge 应被二次确认拦截');
+    assert.equal(ctx._wj.getOrCreate('s1').wj.ledger.blocks.size, 0, '真实 82% < 95% 不误强折（Day-1 回归：误折防线保持）');
+    assert.equal(ctx._wj._pendingNudge.size, 1, 'R24 增量加算后真实 ≈82%：nudge 正确产出（不再被低估口径拦截）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1669,10 +1671,12 @@ test('v0.6.35：Day-3 回归——真实 26% 时不得产出 nudge（观测>预�
       eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i + 1, time: 1000 + i,
         data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: 4750 } });
     }
-    // ③ turn/end：账面 ~81%（k̂4.3 × estRaw 180K），真实 26% → 观测>预测 + 二次确认双重拦截
+    // ③ turn/end：账面 ~81%（k̂4.3 × estRaw 180K），真实 26% → 观测>预测 + 二次确认双重拦截。
+    // 复审 R24（外部审核 P1-3）语义变更：真实 input 加算观测后新增（38 条×4750≈180K）
+    // → 真实 ≈80%——Day-3 误强折防线（<95%）保持，nudge 在真实达线时正确产出
     eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 9, reason: { kind: 'completed' } } });
-    assert.equal(ctx._wj._pendingNudge.size, 0, '真实 26% 不得产出 nudge（Day-3 bb00f425 回归）');
-    assert.ok(!ctx._wj.logs.some((l) => l.msg.includes('nudge 已产出')), '不得有产出日志');
+    assert.equal(ctx._wj._pendingNudge.size, 1, 'R24 增量加算后真实 ≈80%：nudge 正确产出（误强折防线不变）');
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('nudge 已产出')), '真实达线产出日志');
     // v0.7 baseline 后：estFinal+baseline 与真实差距收敛（<20% 阈值），背离日志不再触发属正确行为
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

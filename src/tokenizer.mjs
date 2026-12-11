@@ -76,7 +76,11 @@ export function registerModelTokenizer(provider, model, countTokens) {
   //（诊断显示已生效，实际查询守卫 provider && model 永不命中、恒走 fallback）
   if (!p || !m) throw new TypeError('provider/model 不能为空（trim 后须为非空字符串）');
   _modelTokenizers.set(key, countTokens);
-  return () => _modelTokenizers.delete(key);
+  // 复审 R24（外部审核 P2-6）：dispose 闭包校验所有权——同 key 先注册 A 再覆盖 B 后，
+  // 调用 A 的 dispose 曾把 B 一并删除（静默回退启发式）
+  return () => {
+    if (_modelTokenizers.get(key) === countTokens) _modelTokenizers.delete(key);
+  };
 }
 
 export function unregisterModelTokenizer(provider, model) {
@@ -124,11 +128,19 @@ export function estimateTok(content, opts) {
   // 复审 R11（片M6-X P3）：块属性 getter 抛错（Proxy 陷阱/抛错 getter）穿透事件链——
   // 提取段整体包 try 回退已提取部分（环检测不抛错已确认，此处防的是属性访问器）。
   // 复审 R12（片A P3）：公开签名对 null/标量 opts 设防（解构 null 曾抛 TypeError）；
-  // catch 回退 fallback 保留已提取部分（旧写法 return 1 丢弃多图消息的 N*1100，低估）
-  const { provider, model } = opts ?? {};
+  // catch 回退 fallback 保留已提取部分（旧写法 return 1 丢弃多图消息的 N*1100，低估）。
+  // 复审 R24（外部审核 8）：opts 解构本身也入防御区——带抛错 getter 的 Proxy opts
+  // 曾在解构处直接抛（防御族一致性）
+  let provider;
+  let model;
   let text = '';
   let images = 0;
   let extracted = false;
+  try {
+    ({ provider, model } = opts ?? {});
+  } catch {
+    _tokenizerStats.errors++;
+  }
   try {
     text = typeof content === 'string' ? content : Array.isArray(content) ? extractText(content) : '';
     images = Array.isArray(content) ? countImages(content) : 0;

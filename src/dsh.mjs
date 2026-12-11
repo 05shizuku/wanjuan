@@ -856,7 +856,7 @@ export function apply(ctx, config = {}) {
   const CONTEXT_WINDOW = 128000;     // 兜底窗口（模型未知时；优先用 estimator 的 est.window）
   const TAIL_RETENTION = 20;         // 尾部保护窗：永远不折叠最新的 N 条消息
 
-  const recordUsage = (wj, usage, provider, model, sessionId) => {
+  const recordUsage = (wj, usage, provider, model, sessionId, seq = null) => { // 复审 R24（外部审核 P1-3）：观测 seq
     const u = normalizeUsage(usage);
     if (!u) return;
     if (!plugin.readOnly) warmupModelWindow(wj, provider, model); // v0.8.0：只读实例不写模型自学习/窗口缓存
@@ -965,7 +965,7 @@ export function apply(ctx, config = {}) {
     if (sessionId && u.input > 0) {
       // v0.10.2 复审：去掉 `?? new Map()` 写入即弃陷阱写法（R15-P2-1 同范式）——
       // 构造函数恒初始化，兜底分支创建的临时 Map会让 set 落空且无任何信号
-      plugin._lastRealInput.set(sessionId, { input: u.input, t: Date.now() });
+      plugin._lastRealInput.set(sessionId, { input: u.input, t: Date.now(), seq }); // 复审 R24（外部审核 P1-3）：观测 seq——水位增量加算其后新增消息
     }
     // v0.7.9 P1-2：会话校准状态节流落盘（60s）——baseline/lastRealInput 重启回灌
     // （复审 R11：移到 _lastRealInput 更新之后，持久化值不再滞后一条）
@@ -1555,7 +1555,7 @@ export function apply(ctx, config = {}) {
           src6.provider ? { provider: src6.provider, model: src6.model ?? '' } : null);
         if (ev.data?.usage) {
           const src = ev.data.message?.source ?? {};
-          recordUsage(wj, ev.data.usage, src.provider, src.model, sessionId);
+          recordUsage(wj, ev.data.usage, src.provider, src.model, sessionId, ev.seq); // 复审 R24（外部审核 P1-3）：观测 seq 供增量水位
         }
       } else if (ev.type === 'tool/result') {
         const lastU = plugin._lastUsageRecord?.get(sessionId);
@@ -1714,7 +1714,19 @@ export function apply(ctx, config = {}) {
         try {
           const real = plugin._lastRealInput?.get(sessionId);
           if (real && Date.now() - real.t < 30 * 60 * 1000 && Number.isFinite(real.input) && real.input > 0) {
-            const realRatio = real.input / usable;
+            // 复审 R24（外部审核 P1-3）：真实 input 是「上一次请求」的观测——观测之后
+            // 新增的消息（assistant 输出/工具结果）不在其中，单 turn 涌入巨量输出时
+            // 低估一轮致折叠过晚（源注释自认的已知残差）。加算观测 seq 之后新增 active
+            // 消息的 tok（观测的权威性保留，新增开销不漏算）
+            let extraTok = 0;
+            if (Number.isFinite(real.seq)) {
+              try {
+                for (const m of wj.ledger.getActiveMessages()) {
+                  if ((m.seq ?? 0) > real.seq) extraTok += (m.tok ?? 0);
+                }
+              } catch {}
+            }
+            const realRatio = (real.input + extraTok) / usable;
             if (Math.abs(realRatio - usageRatio) > 0.2) {
               // 节流：钉死会话每个 turn 都背离，10 分钟内不重复打，防淹没日志环
               const lastDivergeT = plugin._lastDivergeLog?.get(sessionId) ?? 0;

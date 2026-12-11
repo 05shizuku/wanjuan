@@ -9,6 +9,12 @@ const UNKNOWN_OUTPUT = 8_192;
 
 const CLS_KEYS = ['text', 'tool', 'sys', 'dev', 'history_sys', 'history_dev'];
 
+// 复审 R24（外部审核 P1-1）：进程级共享校准状态——多会话各自 createWanjuan 建独立
+// Estimator，同路径 models-calib.json 曾各持内存 Map：A 记录 n=1 后 B 落盘时以自己
+// 的 n=1 覆盖同键（「内存更新鲜」假设在多会话下不成立），样本互相丢失、k̂ 反复回退。
+// 同路径的 Estimator 现在共享同一 Map（写入方可见，观测不丢），落盘合并语义随之成立。
+const _sharedCalibs = new Map(); // calibFile path → Map(provider/model → { khatObserved, n })
+
 export class Estimator {
   constructor({ models = {}, onWarn } = {}) {
     this.models = models ?? {}; // 复审 R11（片C P2-1）：显式 null 穿透默认参数（装配侧已同修）
@@ -106,6 +112,13 @@ export class Estimator {
   attachCalibFile(path) {
     if (this.calibFile) return;
     this.calibFile = path;
+    // 复审 R24（外部审核 P1-1）：同路径已有共享校准——直接引用（内存即全进程最新，
+    // 不重复读盘回灌）
+    if (_sharedCalibs.has(path)) {
+      this.calib = _sharedCalibs.get(path);
+      return;
+    }
+    const shared = new Map();
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8'));
       // v0.9.0-m5.11（B-P1-1 收尾）：双格式兼容——wrapped {version, records}（m5.11 起写入，
@@ -122,7 +135,7 @@ export class Estimator {
         // 且零 degraded 信号。形状+范围双查，域外一律丢弃回先验。
         if (rec && typeof rec === 'object' && Number.isFinite(rec.khatObserved) && rec.khatObserved >= 0.5 && rec.khatObserved <= 5.0
             && Number.isInteger(rec.n) && rec.n >= 0) {
-          this.calib.set(k, rec);
+          shared.set(k, rec);
         } else {
           this._degrade('calib-corrupt');
           this._warn(`k̂ 校准条目非法已跳过（先验兜底）: ${k}`);
@@ -131,10 +144,16 @@ export class Estimator {
     } catch (e) {
       // 复审 R11（片C ③）：首次启动无 calib.json 是正常态（ENOENT 静默跳过），
       // 半截/损坏仍 loud（与 report.mjs C-P2-3 区分口径对齐）
-      if (e && e.code === 'ENOENT') return;
+      if (e && e.code === 'ENOENT') {
+        _sharedCalibs.set(path, shared);
+        this.calib = shared;
+        return;
+      }
       this._degrade('calib-unreadable');
       this._warn(`k̂ 校准文件不可读（先验兜底）: ${e?.message ?? e}`); // v0.9.0-m5.6：静默吞改为 loud
     }
+    _sharedCalibs.set(path, shared);
+    this.calib = shared;
   }
 
   getCalibrationState(provider, model) {

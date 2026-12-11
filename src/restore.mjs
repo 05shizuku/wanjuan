@@ -1,6 +1,6 @@
 // src/restore.mjs
 import { join, resolve, sep } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { BlockError } from './blocks.mjs';
 
 export class Restorer {
@@ -96,6 +96,18 @@ export class Restorer {
       const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
       if (!norm(resolve(rawPath)).startsWith(norm(prefix))) {
         throw new BlockError('BAD_RAW_REF', `rawRef 越界（必须位于数据目录内）：${String(block.rawRef).slice(0, 80)}`);
+      }
+      // 复审 R24（外部审核 P2-7）：与 readRaw 同款 realpath 双向核对——数据目录内的
+      // symlink/junction 指向目录外文件时不再绕过越界检查
+      try {
+        const realBase = realpathSync(base);
+        const realBasePrefix = realBase.endsWith(sep) ? realBase : realBase + sep;
+        if (!norm(realpathSync(resolve(rawPath))).startsWith(norm(realBasePrefix))) {
+          throw new BlockError('BAD_RAW_REF', `rawRef 越界（符号链接指向数据目录之外）：${String(block.rawRef).slice(0, 80)}`);
+        }
+      } catch (e) {
+        if (e instanceof BlockError) throw e;
+        // realpath 失败——交由下方 existsSync/RAW_MISSING 归一
       }
       // 复审 R11（片E2a P3）：与 readRaw 的 RAW_MISSING 检查对齐——file 模式对已删除
       // 的 raw 不再静默返回死路径（模型需多一轮失败调用且得不到 reconcile 指引）

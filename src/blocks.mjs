@@ -2,7 +2,7 @@
 import { join, resolve, sep } from 'node:path';
 import {
   openSync, writeFileSync, fsyncSync, closeSync,
-  readFileSync, existsSync, renameSync, unlinkSync, readdirSync,
+  readFileSync, existsSync, renameSync, unlinkSync, readdirSync, realpathSync,
 } from 'node:fs';
 
 export class BlockError extends Error {
@@ -89,6 +89,19 @@ export class BlocksManager {
     }
     if (!existsSync(path)) {
       throw new BlockError('RAW_MISSING', `块 ${blockId} 的原文缺失（rawRef=${path}），请运行 reconcile`);
+    }
+    // 复审 R24（外部审核 P2-7）：resolve 不解析符号链接/junction——数据目录内的链接
+    // 指向目录外文件时可绕过前缀检查读取外部文件。realpath 双向核对（目标与数据根的
+    // 真实路径）封口；realpath 失败（竞态删除）交由下方 readFileSync 的 RAW_MISSING 归一
+    try {
+      const realBase = realpathSync(base);
+      const realBasePrefix = realBase.endsWith(sep) ? realBase : realBase + sep;
+      if (!norm(realpathSync(resolved)).startsWith(norm(realBasePrefix))) {
+        throw new BlockError('BAD_RAW_REF', `rawRef 越界（符号链接指向数据目录之外）：${String(rawRef).slice(0, 80)}`);
+      }
+    } catch (e) {
+      if (e instanceof BlockError) throw e;
+      // realpath 失败（目标消失/权限）——交由 readFileSync 归一 RAW_MISSING/UNREADABLE
     }
     let text;
     try {
