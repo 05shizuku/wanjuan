@@ -283,7 +283,17 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       this._loadLearnedInto(wj); // 模型学习是全局知识，注入每个新会话
       this._attachCalibInto(wj, key, sessionDir); // v0.7.9 P1-2：k̂ 校准 + baseline/lastRealInput 回灌
       let bridgeStatus = {};
-      try { bridgeStatus = JSON.parse(readFileSync(join(sessionDir, 'host-bridge.json'), 'utf8')); } catch {}
+      try {
+        bridgeStatus = JSON.parse(readFileSync(join(sessionDir, 'host-bridge.json'), 'utf8'));
+        // 复审 R28（X2 P3）：非对象形态（字符串/数组/数字）原样赋值曾让每次 markBridge
+        // 对原始值赋属性抛 TypeError → 永久失效 + 每轮补桥全量重桥；损坏与 owner.json 同族 loud
+        if (!bridgeStatus || typeof bridgeStatus !== 'object' || Array.isArray(bridgeStatus)) {
+          this.pushLog('warn', `[wanjuan] host-bridge.json 损坏（${typeof bridgeStatus}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
+          bridgeStatus = {};
+        }
+      } catch (e) {
+        this.pushLog('warn', `[wanjuan] host-bridge.json 不可读（${e?.message ?? e}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
+      }
       this._sessions.set(key, { wj, sid: sessionDir, bridgeStatus });
     }
     return this._sessions.get(key);
@@ -717,11 +727,24 @@ function buildTools(plugin) {
           // 的突变——走 mut 事件持久化（账本事实：内容在 unfold 后可再折叠复原）
           try {
             const nowMs = Date.now();
+            // 复审 R28（X2 P3）：只对「enrich 前确实缺 content」的成员写 mut——普通块
+            //（折叠前本有 content，fold 只改状态不删 ev.content）曾全量重写 mut（事件数
+            // 近乎翻倍的写放大）。enrich 前快照缺失集，enrich 后仅缺失集内获得 content
+            // 的成员落 mut
+            const lackedBefore = new Set((Array.isArray(blockRec?.ids) ? blockRec.ids : [])
+              .filter((id) => { const mm = wj.ledger.messages.get(id); return mm && mm.status === 'active' && mm.ev.content === undefined; }));
+            const mutFailed = [];
             for (const m of wj.ledger.getActiveMessages()) {
-              if (typeof m.content === 'string' && m.content.length > 0 && blockRec?.ids?.includes(m.id)) {
-                wj.ledger.recordMut({ id: m.id, at: nowMs, bytes: Buffer.byteLength(m.content), content: m.content, tok: m.tok ?? 0 });
+              if (!lackedBefore.has(m.id)) continue;
+              if (typeof m.content === 'string' && m.content.length > 0) {
+                try {
+                  wj.ledger.recordMut({ id: m.id, at: nowMs, bytes: Buffer.byteLength(m.content), content: m.content, tok: m.tok ?? 0 });
+                } catch (e) {
+                  mutFailed.push(m.id); // 复审 R28（X1 F2）：部分失败不再静默——重启丢 content 需信号
+                }
               }
             }
+            if (mutFailed.length > 0) plugin.pushLog('warn', `[unfold] ${mutFailed.length} 条消息的 content 持久化（mut）失败：${mutFailed.slice(0, 5).join('、')}——重启后将再丢失，考虑重新 unfold`);
           } catch {}
           const badLines = wj.blocks.lastReadBadLines ?? 0;
           // R12-P3-2 + R13 深化：披露口径 = 块内恢复后仍缺 content 的条数——覆盖「坏行」与
@@ -1122,16 +1145,19 @@ export function apply(ctx, config = {}) {
     // v0.6.20：sid 由发起方锁定——异步回调完成时 _currentSessionId 可能已切换，
     // 猜当前会话会把 A 的状态写进 B 的 host-bridge.json（竞态推演属实）
     if (!blockId || !plugin.dir || plugin.readOnly) return; // v0.8.0：只读实例不持久化桥接状态
-    if (status === 'ok' && sid) {
+    if (sid && (status === 'ok' || (status === 'skip' && /不在宿主表面/.test(String(error ?? ''))))) {
       // 复审 R24（外部审核 S3 P2）：桥接成功 = 宿主上下文真实收缩——旧真实观测
       //（度量折叠前上下文）从此失真，30min 窗内连环 emergency 白折（复现：真实 58%
       // 仍每 turn 强折 5 条）与「建议开新会话」误导告警的根因。失效让水位回账面口径
-      //（折叠后 estRaw 已降，账面即真实）
+      //（折叠后 estRaw 已降，账面即真实）。
+      // 复审 R28（X2 P3）：'not found in surface' 类 skip 同样证明宿主真实收缩
+      //（区间已不在表面＝宿主已自行压缩）——曾不失效致陈旧 100%+ 水位每 turn 重入
+      // emergency（差分复现：skip 分支 T2 次数=2 vs ok 分支=1）
       plugin._lastRealInput?.delete(sid);
     }
     try {
       const srec = plugin.getOrCreate(sid ?? 'default');
-      if (status === 'ok') {
+      if (status === 'ok' || (status === 'skip' && /不在宿主表面/.test(String(error ?? '')))) {
         // 复审 R27（W2 F4）：持久化副本同步失效——calib.json 残留折叠前观测，60s 节流窗内
         // 重启回灌曾让白折复活（复现：重启后 116.9% 判定强折 25 条，真实 36.7%）。
         // baseline 保留（结构性开销仍有效），lastRealInput 置 null
@@ -1144,7 +1170,11 @@ export function apply(ctx, config = {}) {
             writeFileSync(ct, JSON.stringify({ baseline: cb.baseline ?? null, lastRealInput: null }), 'utf8');
             renameSync(ct, cpath);
           }
-        } catch {}
+        } catch (e) {
+          // 复审 R28（X1 F1）：失效写失败不再静默——calib.json 残留折叠前观测会让重启
+          // 白折复活无信号（EPERM/磁盘满 loud，与 R17 会话校准落盘失败同族）
+          try { plugin.pushLog('warn', `calib.json 观测失效写失败（重启可能白折复发）：${e?.message ?? e}`); } catch {}
+        }
       }
       const rec = { status, at: Date.now(), ...(error ? { error: String(error).slice(0, 200) } : {}) };
       srec.bridgeStatus = srec.bridgeStatus ?? {};
