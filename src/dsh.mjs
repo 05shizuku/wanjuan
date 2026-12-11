@@ -318,7 +318,7 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       // 模块级单例 DEFAULT_MODELS，直接写曾跨数据目录实例串数据（dir2 的 learned 泄漏
       // 进 dir1 estimator）；克隆后写
       const models = wj.estimator.models === DEFAULT_MODELS
-        ? (wj.estimator.models = { ...DEFAULT_MODELS })
+        ? (wj.estimator.models = structuredClone(DEFAULT_MODELS))
         : wj.estimator.models;
       for (const [provider, ms] of Object.entries(disk)) {
         const pp = (models[provider] ??= {});
@@ -375,7 +375,10 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
     }
     manualSummary += `\n\n【折叠产物】${foldNote ? foldNote + '，' : ''}此块已折叠、原文不在当前上下文中；需要原文请用 wj_decompress（档案调阅，非当前记忆）。`;
     wj.compressor.compress({
-      ...args,
+      // 复审 R26（U2 P3）：模型可控参数白名单——...args 曾把 tier/seqSpan/topics 直达
+      // fold 事件与桥接锚点（seqSpan 伪造可使宿主 compactRegion 压缩任意区间）
+      ids: args.ids,
+      range: args.range,
       summary: manualSummary,
       // 手动路径也补 sumTok（此前只有自动折叠路径传了）
       sumTok: estimateTok(manualSummary), // P0-8 + P2：单消息场景 estRaw ≡ tok，直用 estimateTok 不触发 unknown-model degrade
@@ -1019,7 +1022,9 @@ export function apply(ctx, config = {}) {
   // M3.6b 自学习：解析成功的窗口持久化到 <数据目录>/models.learned.json，
   // 下次加载合并进 estimator——别人用任何模型都零配置、自愈、无需发版。
   // M4：窗口缓存 TTL（默认 30 分钟，config.windowTtlMs 可调）——宿主侧配置突变自动嗅探
-  const WINDOW_TTL = Number(config.windowTtlMs) > 0 ? Number(config.windowTtlMs) : 30 * 60 * 1000;
+  // 复审 R26（U2 P3）：实用下界 1s——TTL=1 时每次 usage 都 resolveModelInfo+读改写
+  // learned 文件+推日志（刷爆日志环致 wj_report 失效）
+  const WINDOW_TTL = Number(config.windowTtlMs) >= 1000 ? Number(config.windowTtlMs) : 30 * 60 * 1000;
   const _windowCache = new Map(); // key -> { w, at }（解析失败不缓存 w，下次重试）
   const mergeLearned = (wj, provider, model, info) => {
     try {
@@ -1027,7 +1032,7 @@ export function apply(ctx, config = {}) {
       // wj.estimator.models 是 index 模块级单例 DEFAULT_MODELS，直接写曾永久改写全局
       // 常量并跨数据目录实例串数据（dir2 的 learned 值泄漏进 dir1 的 estimator）
       const models = wj.estimator.models === DEFAULT_MODELS
-        ? (wj.estimator.models = { ...DEFAULT_MODELS })
+        ? (wj.estimator.models = structuredClone(DEFAULT_MODELS))
         : wj.estimator.models;
       const p = (models[provider] ??= {});
       p[model] = {
@@ -1337,7 +1342,9 @@ export function apply(ctx, config = {}) {
         const srcTok = Number(blk?.srcTok ?? 0);
         if (srcTok > 0) {
           const perTok = Number(config.bridgeTimeoutPerTokMs) > 0 ? Number(config.bridgeTimeoutPerTokMs) : 1;
-          const cap = Number(config.bridgeTimeoutMaxMs) > 0 ? Number(config.bridgeTimeoutMaxMs) : 900000;
+          // 复审 R26（U2 P3）：cap 钳 setTimeout 安全域（2^31-1=24.8 天——双大值配置曾把
+        // setTimeout 钳到 1ms 致每次桥接全灭 + limbo 百日毒窗）；实用上限 1 小时
+        const cap = Math.min(Number(config.bridgeTimeoutMaxMs) > 0 ? Number(config.bridgeTimeoutMaxMs) : 900000, 60 * 60 * 1000, 2 ** 31 - 1);
           timeoutMs = Math.min(cap, Math.max(timeoutMs, 60000 + Math.round(srcTok * perTok)));
         }
       } catch {}
@@ -1992,7 +1999,10 @@ export function apply(ctx, config = {}) {
             plugin.pushLog('log', `[nudge] pending 已陈旧（turn ${pending.turn} → ${turnNo}），丢弃`);
             plugin._pendingNudge.delete(hitKey);
           } else if ((plugin._injectedTurns.get(hitKey) ?? new Set()).has(turnNo)) {
-            plugin._pendingNudge.delete(hitKey); // 防御性兜底
+            // 复审 R26（U2 P2）：同 turn 第二个非空 pre-step（工具调用常态）曾删除 pending
+            //——accept 全链退化（记账日志/R16 披露/pruneFolded/reject 补记全丢）。按
+            // v0.6.29 修订语义：注入后必须保留 pending 供 accept 消费，此处仅防重复注入
+            plugin.pushLog('log', '[nudge] 本 turn 已注入过（同 turn 多步骤），pending 保留供 accept 消费');
           } else {
             const msgs = decision?.messages;
             if (!Array.isArray(msgs) || msgs.length === 0) {

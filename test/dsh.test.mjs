@@ -2897,7 +2897,7 @@ test('M4 战役二：窗口缓存 30 分钟 TTL——宿主配置突变可被嗅
     const { ctx, eventHandlers } = freshCtx(dir);
     let resolveCalls = 0;
     ctx.llm = { resolveModelInfo: async () => { resolveCalls += 1; return { context: { contextWindow: 1000000 } }; } };
-    apply(ctx, { dir, shadowMode: false, windowTtlMs: 50 });
+    apply(ctx, { dir, shadowMode: false, windowTtlMs: 1000 }); // 复审 R26：TTL 下界 1s（防刷爆），测试同步
     const emitUsage = () => eventHandlers['session/event']({
       type: 'assistant/message', sessionId: 's1', seq: 1, time: 1000,
       data: { message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'nvmine', model: 'glm' }, content: [] }, usage: { inputTokens: 100, cacheReadTokens: 0 } },
@@ -2907,8 +2907,8 @@ test('M4 战役二：窗口缓存 30 分钟 TTL——宿主配置突变可被嗅
     emitUsage();
     await new Promise((r) => setImmediate(r));
     assert.equal(resolveCalls, 1, 'TTL 内不重复解析');
-    // 等真实 TTL（50ms）过期后再次投递 → 应重新解析（嗅探配置突变）
-    await new Promise((r) => setTimeout(r, 70));
+    // 等真实 TTL（1000ms）过期后再次投递 → 应重新解析（嗅探配置突变）
+    await new Promise((r) => setTimeout(r, 1100));
     emitUsage();
     await new Promise((r) => setImmediate(r));
     assert.equal(resolveCalls, 2, 'TTL 过期后应重新解析（嗅探配置突变）');
