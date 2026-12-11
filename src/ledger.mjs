@@ -131,7 +131,14 @@ export class Ledger {
       } else {
         // 旧语义：id 字典序区间（仅当 id 排序与时间序一致时才安全）
         // 复审 R11（微审片1 ①）：range 解构在 blocks.set 之前——缺 range 的损坏事件
-        // 抛错降级时不再残留无成员幽灵 block
+        // 抛错降级时不再残留无成员幽灵 block。
+        // 复审 R25（T2 P3）：可迭代但形状非法的 range 脏值（字符串 'm1' 解构为 ['m','1']、
+        // 数字端点、单元素）曾静默空转后仍注册幽灵块——先校验形状再解构
+        if (!Array.isArray(ev.range) || ev.range.length !== 2
+          || typeof ev.range[0] !== 'string' || typeof ev.range[1] !== 'string') {
+          this._degrade('malformed-event');
+          return;
+        }
         const [start, end] = ev.range;
         for (const [id, m] of this.messages) {
           if (id >= start && id <= end && m.status === 'active') {
@@ -152,7 +159,11 @@ export class Ledger {
       this.blocks.set(ev.block, block); // R11（微审片1 ①）：注册移到分支后——坏事件降级不残留幽灵 block
     } else if (ev.k === 'evict') {
       // v0.9.0-m5.2：同 fold——未知 id 物化 evicted stub（压缩流 evict 事件重放自足）
+      // 复审 R25（T2 P3）：ids 形状校验——字符串 'm1' 曾被字符迭代成 'm'/'1' 两个幽灵
+      // evicted stub（账本恰有单字符 id 真实消息时被不可逆驱逐）
+      if (!Array.isArray(ev.ids)) { this._degrade('malformed-event'); return; }
       for (const id of ev.ids) {
+        if (typeof id !== 'string' || !id) { this._degrade('malformed-event'); continue; }
         const m = this.messages.get(id);
         if (!m) this.messages.set(id, { ev: { k: 'msg', id }, status: 'evicted' });
         else m.status = 'evicted';

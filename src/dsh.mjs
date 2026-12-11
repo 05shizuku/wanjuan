@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 //  - render 签名修正为 (_args, value) => value，防止宿主把 args 误当返回值处理导致 content.some 崩溃。
 import { readFileSync, writeFileSync, appendFileSync, statSync, existsSync, renameSync, readdirSync, mkdirSync, readlinkSync, realpathSync } from 'node:fs';
 import { join, isAbsolute, dirname, resolve } from 'node:path';
-import { createWanjuan, PHILOSOPHY_KEEP_DROP } from './index.mjs';
+import { createWanjuan, PHILOSOPHY_KEEP_DROP, DEFAULT_MODELS } from './index.mjs';
 import { buildReport } from './report.mjs';
 import { LockManager } from './lock.mjs'; // v0.8.0 根锁
 import z from '@deepseek-ai/schemastery'; // v0.9.0-m5.4a：Config schema 用宿主同款 schemastery（3.19.0）
@@ -314,9 +314,15 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
   _loadLearnedInto(wj) {
     try {
       const disk = JSON.parse(readFileSync(join(this.dir, 'models.learned.json'), 'utf8'));
-      for (const [provider, models] of Object.entries(disk)) {
-        const pp = (wj.estimator.models[provider] ??= {});
-        Object.assign(pp, models);
+      // 复审 R25（T1 F3）：与 mergeLearned 同族——dsh 路径的 estimator.models 是 index
+      // 模块级单例 DEFAULT_MODELS，直接写曾跨数据目录实例串数据（dir2 的 learned 泄漏
+      // 进 dir1 estimator）；克隆后写
+      const models = wj.estimator.models === DEFAULT_MODELS
+        ? (wj.estimator.models = { ...DEFAULT_MODELS })
+        : wj.estimator.models;
+      for (const [provider, ms] of Object.entries(disk)) {
+        const pp = (models[provider] ??= {});
+        Object.assign(pp, ms);
       }
     } catch {}
   }
@@ -884,12 +890,15 @@ export function apply(ctx, config = {}) {
         // v0.7.6 P2(C2)：estRaw 高估样本（rawGap≤0）不得采纳——min 规则会把 baseline 永久锁 0。
         // 下行保持 min 即时收敛，上行改慢速 EMA（10%/次）自愈。
         const rawGap = u.input - est.estRaw;
-        const prev = plugin._sessionBaseline?.get(sessionId);
+        let prev = plugin._sessionBaseline?.get(sessionId);
         // 复审 R24（外部审核 S2 P3）：baseline 补模型维度——旧模型测得的结构性开销被
         // 新模型沿用时，残差污染新模型 k̂ 校准至钳顶 5.0 并持久化跨会话传播（estFinal
-        // 虚高 120% 复现实证）。模型变化即重置基线（新模型冷启动重新吸收）
+        // 虚高 120% 复现实证）。模型变化即重置基线（新模型冷启动重新吸收）。
+        // 复审 R25（T1 F2）：delete 后旧 prev 引用不再参与分支——else-if 曾对孤对象
+        // EMA 上行且不 set 回 → baseline 归零 → k̂ 5.0 钳顶持久化（修复自身缺陷）
         if (prev && prev.modelKey && prev.modelKey !== `${provider ?? ''}/${model ?? ''}`) {
           plugin._sessionBaseline.delete(sessionId);
+          prev = null;
         }
         const prevFresh = plugin._sessionBaseline?.get(sessionId);
         if (prevFresh) prevFresh.modelKey = `${provider ?? ''}/${model ?? ''}`;
