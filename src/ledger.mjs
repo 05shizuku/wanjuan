@@ -533,18 +533,40 @@ export class Ledger {
         ...(ids && ids.length > 0 ? { ids } : {}), ...(stubsOut && stubsOut.length > 0 ? { stubs: stubsOut } : {}), ...(span ? { seqSpan: span } : {}), ...(atRangeOut ? { atRange: atRangeOut } : {}), ...(b.note ? { note: b.note } : {}) });
     }
     if (evictedIds.length > 0) out.push({ k: 'evict', ids: evictedIds }); // v0.7.9 N-1：驱逐状态随流恢复
+    // v0.10.3 复审 W29（第 7 轮，红队推翻「重提升无消费方偏差」裁决）：换父/ unfold
+    // 后旧父 children 残留死引用（_apply promote 只写 child.promotedInto 不清旧父），
+    // 原样发射会让重放把子块重新挂回旧父——实测 getLeafBlocks/search/leafTok 五消费
+    // 方两侧漂移 + 水位守恒破坏。按内存终态过滤：只保留 promotedInto 仍指向本块的
+    // 子块（事件=终态快照语义）；过滤后为空则该 promote 事件不输出。
+    const promoCandidates = [];
     for (const b of this.blocks.values()) {
       if (b.children && b.children.length > 0) {
-        // v0.10.3 复审 W29（第 7 轮，红队推翻「重提升无消费方偏差」裁决）：换父/ unfold
-        // 后旧父 children 残留死引用（_apply promote 只写 child.promotedInto 不清旧父），
-        // 原样发射会让重放把子块重新挂回旧父——实测 getLeafBlocks/search/leafTok 五消费
-        // 方两侧漂移 + 水位守恒破坏。按内存终态过滤：只保留 promotedInto 仍指向本块的
-        // 子块（事件=终态快照语义）；过滤后为空则该 promote 事件不输出。
         const liveChildren = b.children.filter((c) => this.blocks.get(c)?.promotedInto === b.id);
         if (liveChildren.length === 0) continue;
-        out.push({ k: 'promote', parent: b.id, children: liveChildren, srcTok: b.srcTok, sumTok: b.sumTok, tier: b.tier,
-          ...(b.atRange ? { atRange: b.atRange } : {}) });
+        promoCandidates.push({ parent: b.id, children: liveChildren, srcTok: b.srcTok, sumTok: b.sumTok, tier: b.tier, atRange: b.atRange ?? null });
       }
+    }
+    // v0.10.3 复审 W32（第 9 批，第 8 批复审登记的 P3 边缘项收口）：promote 事件拓扑排序——
+    // 虚拟父块（promote 物化、无 fold 载体）又挂到插入序更早的 fold 块下时，按 blocks Map
+    // 序发射会让重放处理引用方时子块尚未物化（L _apply promote 的 if (child) 跳过
+    // promotedInto 写入）→ 终态死引用。排序保证「被引用为子块的块先物化」：children 中
+    // 自身也有 promote 事件的块先发射；emitted 防护兼作环断路（历史环由 assertInvariants loud）。
+    const byParent = new Map(promoCandidates.map((p) => [p.parent, p]));
+    const emitted = new Set();
+    const ordered = [];
+    const visit = (p) => {
+      if (emitted.has(p.parent)) return;
+      emitted.add(p.parent);
+      for (const c of p.children) {
+        const cp = byParent.get(c);
+        if (cp) visit(cp);
+      }
+      ordered.push(p);
+    };
+    for (const p of promoCandidates) visit(p);
+    for (const p of ordered) {
+      out.push({ k: 'promote', parent: p.parent, children: p.children, srcTok: p.srcTok, sumTok: p.sumTok, tier: p.tier,
+        ...(p.atRange ? { atRange: p.atRange } : {}) });
     }
     return out;
   }

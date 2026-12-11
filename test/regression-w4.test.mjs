@@ -94,6 +94,36 @@ test('W29：换父死引用——assertInvariants loud、压缩流终态过滤�
   } finally { cleanup(); }
 });
 
+test('W32：虚拟父块挂到早插入序 fold 块下——压缩流拓扑排序保证重放终态一致', () => {
+  const { ledger, compressor, store, cleanup } = fresh();
+  try {
+    ledger.recordMsg({ id: 'm1', at: 1, tok: 100, seq: 1, content: 'alpha' });
+    ledger.recordMsg({ id: 'm2', at: 2, tok: 100, seq: 2, content: 'beta' });
+    compressor.compress({ ids: ['m1'], summary: 'b1 摘要', sumTok: 10 });
+    compressor.compress({ ids: ['m2'], summary: 'b2 摘要', sumTok: 10 });
+    // b3 虚拟父（promote 物化，Map 插入序最晚）；再把 b3 挂到 b2（Map 序早于 b3）下
+    ledger.recordPromote({ parent: 'b3', children: ['b1'], srcTok: 100, sumTok: 10, tier: 2 });
+    ledger.recordPromote({ parent: 'b2', children: ['b3'], srcTok: 100, sumTok: 10, tier: 3 });
+    // 内存终态：b1→b3、b3→b2、b2 为根——无死引用，assertInvariants 应通过
+    assert.doesNotThrow(() => ledger.assertInvariants(), '前置：内存终态无死引用');
+    // 旧代码按 Map 序发射（promote b2:[b3] 先于 promote b3:[b1]）——重放处理 b2 的
+    // promote 时 b3 尚未物化 → 跳过 promotedInto → 终态 b3 无父（死引用 + loud）
+    const events = ledger._compactionEvents();
+    const promotes = events.filter((e) => e.k === 'promote').map((e) => e.parent);
+    assert.deepEqual(promotes, ['b3', 'b2'], '拓扑排序：b3（被引用为子块）先于 b2（引用方）发射');
+    store.compact(events);
+    const ledger2 = new Ledger({ store });
+    assert.doesNotThrow(() => ledger2.assertInvariants(), '重放后无死引用（旧实现终态 b3 丢父 + loud）');
+    assert.equal(ledger2.blocks.get('b3').promotedInto, 'b2', 'b3 终态父 = 内存终态');
+    assert.equal(ledger2.blocks.get('b1').promotedInto, 'b3', 'b1 终态父 = 内存终态');
+    assert.deepEqual(
+      ledger2.getLeafBlocks().map((b) => b.id).sort(),
+      ledger.getLeafBlocks().map((b) => b.id).sort(),
+      'getLeafBlocks 压缩前后一致（旧实现 b2 误变 leaf）'
+    );
+  } finally { cleanup(); }
+});
+
 function freshCtx(dir) {
   const registered = [];
   const eventHandlers = {};
