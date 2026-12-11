@@ -103,6 +103,9 @@ export class Ledger {
           ? new Map(ev.stubs.filter((s) => s && typeof s.id === 'string').map((s) => [s.id, s]))
           : null;
         for (const id of ev.ids) {
+          // 复审 R27（W1 F1）：R26 声称的逐元素字符串校验实际未落地（commit 虚报）——
+          // 数字/空元素曾物化幽灵 folded stub 并入 block.ids 且零 degrade（与 evict 侧对称）
+          if (typeof id !== 'string' || !id) { this._degrade('malformed-event'); continue; }
           const m = this.messages.get(id);
           if (!m) {
             const stub = { k: 'msg', id };

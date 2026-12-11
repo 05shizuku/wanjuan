@@ -711,6 +711,18 @@ function buildTools(plugin) {
         try {
           const rawMsgs = wj.blocks.readRaw(args.blockId, blockRec?.rawRef || undefined, { tolerant: true }); // B-P2-9 裁决 + R13-P2-2 rawRef 对称
           wj.restorer.enrichFromRaw(rawMsgs);
+          // 复审 R27（W2 F5）：回灌持久化——enrichFromRaw 只改内存（设计上不落盘事件），
+          // compactNow 后 unfold 的 stub-active 消息重启即丢 content，再折叠产出无 content
+          // 空壳 raw 且旧块被孤儿回收（三连复现实证）。回灌本质是「账本消息获得 content」
+          // 的突变——走 mut 事件持久化（账本事实：内容在 unfold 后可再折叠复原）
+          try {
+            const nowMs = Date.now();
+            for (const m of wj.ledger.getActiveMessages()) {
+              if (typeof m.content === 'string' && m.content.length > 0 && blockRec?.ids?.includes(m.id)) {
+                wj.ledger.recordMut({ id: m.id, at: nowMs, bytes: Buffer.byteLength(m.content), content: m.content, tok: m.tok ?? 0 });
+              }
+            }
+          } catch {}
           const badLines = wj.blocks.lastReadBadLines ?? 0;
           // R12-P3-2 + R13 深化：披露口径 = 块内恢复后仍缺 content 的条数——覆盖「坏行」与
           // 「整行丢失」两种形态（enrichFromRaw 的 raw 作用域计数盖不住后者）
@@ -1119,6 +1131,21 @@ export function apply(ctx, config = {}) {
     }
     try {
       const srec = plugin.getOrCreate(sid ?? 'default');
+      if (status === 'ok') {
+        // 复审 R27（W2 F4）：持久化副本同步失效——calib.json 残留折叠前观测，60s 节流窗内
+        // 重启回灌曾让白折复活（复现：重启后 116.9% 判定强折 25 条，真实 36.7%）。
+        // baseline 保留（结构性开销仍有效），lastRealInput 置 null
+        try {
+          const cpath = join(srec.sid, 'calib.json');
+          let cb = {};
+          try { cb = JSON.parse(readFileSync(cpath, 'utf8')); } catch {}
+          if (cb.lastRealInput) {
+            const ct = `${cpath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            writeFileSync(ct, JSON.stringify({ baseline: cb.baseline ?? null, lastRealInput: null }), 'utf8');
+            renameSync(ct, cpath);
+          }
+        } catch {}
+      }
       const rec = { status, at: Date.now(), ...(error ? { error: String(error).slice(0, 200) } : {}) };
       srec.bridgeStatus = srec.bridgeStatus ?? {};
       srec.bridgeStatus[blockId] = rec;
@@ -1348,6 +1375,9 @@ export function apply(ctx, config = {}) {
           timeoutMs = Math.min(cap, Math.max(timeoutMs, 60000 + Math.round(srcTok * perTok)));
         }
       } catch {}
+      // 复审 R27（W1 F2）：基线 timeoutMs 同钳——srcTok<=0 的块（旧账本/补桥 miss）
+      // 走不到上方 cap 分支，用户显式大值曾直通 setTimeout 溢出域（钳 1ms 全灭）
+      timeoutMs = Math.min(timeoutMs, 60 * 60 * 1000, 2 ** 31 - 1);
       plugin._lastBridgeTimeout = timeoutMs; // 测试与诊断挂钩
       let timeoutRej;
       let timedOut = false; // 复审 R11（片B1 P2）：状态标志替代文案匹配——自设 abort reason 是英文
@@ -1708,7 +1738,10 @@ export function apply(ctx, config = {}) {
         try { wj.estimator.clearDegraded(); } catch {} // R15-P2-4：水位路径的 estimate 标记不消费不落档，就地清掉（下次调用按现状重生成，清了不丢信息）
         // M3.6：窗口三级取值——宿主注册表（动态预热缓存）→ models.json → 128K 兜底
         const wEntry = _windowCache.get(JSON.stringify([provider, model ?? ''])); // R12：JSON key 同型修复
-        const hostWindow = wEntry && Number.isFinite(wEntry.w) ? wEntry.w : undefined;
+        // 复审 R27（W2 F3）：host 源窗口与 models.json 同款防线（okWin ≥1024 下界）——
+        // 宿主注册表病态小窗口（0<w≤8192）曾让 usable=1 → 天文水位恒强折（真实水位个位数
+        // 百分比复现），且双源校验不一致
+        const hostWindow = wEntry && Number.isFinite(wEntry.w) && wEntry.w >= 1024 ? wEntry.w : undefined;
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
           : (est.window && est.window > 0 ? est.window : CONTEXT_WINDOW);
