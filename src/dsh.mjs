@@ -283,17 +283,22 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       this._loadLearnedInto(wj); // 模型学习是全局知识，注入每个新会话
       this._attachCalibInto(wj, key, sessionDir); // v0.7.9 P1-2：k̂ 校准 + baseline/lastRealInput 回灌
       let bridgeStatus = {};
-      try {
-        bridgeStatus = JSON.parse(readFileSync(join(sessionDir, 'host-bridge.json'), 'utf8'));
+      const bridgePath = join(sessionDir, 'host-bridge.json');
+      if (existsSync(bridgePath)) {
         // 复审 R28（X2 P3）：非对象形态（字符串/数组/数字）原样赋值曾让每次 markBridge
         // 对原始值赋属性抛 TypeError → 永久失效 + 每轮补桥全量重桥；损坏与 owner.json 同族 loud
-        if (!bridgeStatus || typeof bridgeStatus !== 'object' || Array.isArray(bridgeStatus)) {
-          this.pushLog('warn', `[wanjuan] host-bridge.json 损坏（${typeof bridgeStatus}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
-          bridgeStatus = {};
+        try {
+          bridgeStatus = JSON.parse(readFileSync(bridgePath, 'utf8'));
+          if (!bridgeStatus || typeof bridgeStatus !== 'object' || Array.isArray(bridgeStatus)) {
+            this.pushLog('warn', `[wanjuan] host-bridge.json 损坏（${bridgeStatus === null ? 'null' : Array.isArray(bridgeStatus) ? 'array' : typeof bridgeStatus}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
+            bridgeStatus = {};
+          }
+        } catch (e) {
+          this.pushLog('warn', `[wanjuan] host-bridge.json 不可读（${e?.message ?? e}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
         }
-      } catch (e) {
-        this.pushLog('warn', `[wanjuan] host-bridge.json 不可读（${e?.message ?? e}），桥接状态已重置——历史终态丢失，冷启动将全量补桥`);
       }
+      // 复审 R29（Y1 P3）：ENOENT（新会话常态——首次 markBridge 前文件不存在）不再刷
+      // 误导 warn「历史终态丢失」（与 owner.json existsSync 分流同族）
       this._sessions.set(key, { wj, sid: sessionDir, bridgeStatus });
     }
     return this._sessions.get(key);
@@ -326,11 +331,15 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
       const disk = JSON.parse(readFileSync(join(this.dir, 'models.learned.json'), 'utf8'));
       // 复审 R25（T1 F3）：与 mergeLearned 同族——dsh 路径的 estimator.models 是 index
       // 模块级单例 DEFAULT_MODELS，直接写曾跨数据目录实例串数据（dir2 的 learned 泄漏
-      // 进 dir1 estimator）；克隆后写
+      // 进 dir1 estimator）；克隆后写。
+      // 复审 R29（Y2 P2）：保留键过滤——'__proto__'/'constructor'/'prototype' 经
+      // Object.entries 枚举后 Object.assign 曾污染 Object.prototype（全局原型注入，
+      // 幽灵模型零 degrade 直达水位分母 fail-open）
       const models = wj.estimator.models === DEFAULT_MODELS
         ? (wj.estimator.models = structuredClone(DEFAULT_MODELS))
         : wj.estimator.models;
       for (const [provider, ms] of Object.entries(disk)) {
+        if (provider === '__proto__' || provider === 'constructor' || provider === 'prototype') continue;
         const pp = (models[provider] ??= {});
         Object.assign(pp, ms);
       }
@@ -720,6 +729,11 @@ function buildTools(plugin) {
         let disc = '';
         try {
           const rawMsgs = wj.blocks.readRaw(args.blockId, blockRec?.rawRef || undefined, { tolerant: true }); // B-P2-9 裁决 + R13-P2-2 rawRef 对称
+          // 复审 R29（Y1 P2）：缺失集快照必须在 enrichFromRaw【之前】——enrich 同步回灌
+          // 内存 ev.content，快照取在之后则 lackedBefore 恒空（第 28 轮修复把 R27 mut
+          // 持久化完全架空，端到端复现：stub 块 unfold mut=0、重启 content 再丢失）
+          const lackedBefore = new Set((Array.isArray(blockRec?.ids) ? blockRec.ids : [])
+            .filter((id) => { const mm = wj.ledger.messages.get(id); return mm && mm.status === 'active' && mm.ev.content === undefined; }));
           wj.restorer.enrichFromRaw(rawMsgs);
           // 复审 R27（W2 F5）：回灌持久化——enrichFromRaw 只改内存（设计上不落盘事件），
           // compactNow 后 unfold 的 stub-active 消息重启即丢 content，再折叠产出无 content
@@ -729,10 +743,7 @@ function buildTools(plugin) {
             const nowMs = Date.now();
             // 复审 R28（X2 P3）：只对「enrich 前确实缺 content」的成员写 mut——普通块
             //（折叠前本有 content，fold 只改状态不删 ev.content）曾全量重写 mut（事件数
-            // 近乎翻倍的写放大）。enrich 前快照缺失集，enrich 后仅缺失集内获得 content
-            // 的成员落 mut
-            const lackedBefore = new Set((Array.isArray(blockRec?.ids) ? blockRec.ids : [])
-              .filter((id) => { const mm = wj.ledger.messages.get(id); return mm && mm.status === 'active' && mm.ev.content === undefined; }));
+            // 近乎翻倍的写放大）
             const mutFailed = [];
             for (const m of wj.ledger.getActiveMessages()) {
               if (!lackedBefore.has(m.id)) continue;
@@ -795,7 +806,9 @@ function buildTools(plugin) {
         }
         // v0.6.5：可选深读落盘日志（事故现场不重启也能看）
         let deepLog = '';
-        const want = Math.min(Number(args?.logTail) || 0, 200);
+        // 复审 R29（Y2 P3）：整数化——小数入参（0.5）经 slice(-0.5)→-0 曾突破 ≤200 行
+        // 契约全量注入落盘日志（事故现场审计场景反向压垮上下文）
+        const want = Math.min(Math.max(0, Math.floor(Number(args?.logTail) || 0)), 200);
         if (want > 0 && plugin.dir) {
           try {
             const lp = join(plugin.dir, 'wanjuan.log.jsonl');

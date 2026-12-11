@@ -38,8 +38,11 @@ export class Estimator {
   }
 
   _lookupModel(provider, model) {
-    const p = this.models[provider];
-    if (!p || !p[model]) {
+    // 复审 R29（Y2 P2）：原型链防御——provider='__proto__'/'constructor' 时 this.models[p]
+    // 取到继承访问器/Object 构造器（truthy），幽灵条目零 degrade 直达水位分母 fail-open；
+    // hasOwnProperty 限定 own 属性
+    const p = Object.prototype.hasOwnProperty.call(this.models, provider) ? this.models[provider] : undefined;
+    if (!p || !p[model] || !Object.prototype.hasOwnProperty.call(p, model)) {
       // 复审 R11（片C2 ①）：unknown-model warn 同款节流（DEFAULT_MODELS={} 降级时
       // estimate 双查 + fits 复调每轮最多 4 条重复 warn 刷屏）；degrade 本身有去重
       this._unknownModelWarned = this._unknownModelWarned ?? new Set();
