@@ -76,14 +76,18 @@ export class Estimator {
     // 复审 R11（片E1a P3）：okWin 加实用下界 1024——病态小 window（0<w≤2）让交叉复检
     // 兜底 outFinal=1 → fits 预算 ≤0 恒折
     const okWin = Number.isFinite(info.window) && info.window >= 1024;
-    const okOut = Number.isFinite(info.output) && info.output > 0;
+    // v0.10.4 P1-B：缺 output 字段合法 → output=0（可用=window，回退旧口径，不猜 8192 不
+    // degrade）——官方 resolve_max_tokens 语义下 output 预算未知时按全额窗口计 prompt 线；
+    // 有值但非法（非有限/≤0）才走兜底 8192（保守方向不变）
+    const hasOut = info.output !== undefined;
+    const okOut = hasOut ? (Number.isFinite(info.output) && info.output > 0) : true;
     // 复审 R11（片E1a P2）：khatPrior 与 calib 侧 [0.5,5.0] 域校验对称——(0,0.5) 让
     // estFinal 系统性低估 fail-open（冷启动前 5 样本零信号）、>5/天文数字让加权溢出
     // Infinity 恒折；此前只堵 ≤0/NaN 是同危害族漏网变体
     const okPrior = info.khatPrior === undefined || (Number.isFinite(info.khatPrior) && info.khatPrior >= 0.5 && info.khatPrior <= 5.0);
     // 复审 R11（片E1a P3）：关系式 output<window——手编 output≥window 时 fits 预算恒负
-    // → 恒 false 水位失效；output 兜底回 8192
-    const okRel = !okWin || !okOut ? true : info.output < info.window;
+    // → 恒 false 水位失效；output 兜底回 8192（缺字段时 output=0 < window 恒成立，不查关系式）
+    const okRel = !okWin || !okOut || !hasOut ? true : info.output < info.window;
     if (!okWin || !okOut || !okPrior || !okRel) {
       // 复审 R10（片A P3-4）：warn 按 key 节流——estimate 双查 + fits 复调每轮最多
       // 4 次同 warn 刷屏；degrade 本身有去重，warn 只首次发声
@@ -97,7 +101,7 @@ export class Estimator {
       // 复审 R11（片C P3-2）：兜底后交叉复检——(a) window 兜底 128K 而合法 output>128K；
       // (b) window 合法 <8192 而 output 兜底 8192——交叉组合 fits 预算恒负（fail-open）
       let winFinal = okWin ? info.window : UNKNOWN_WINDOW;
-      let outFinal = (okOut && okRel) ? info.output : UNKNOWN_OUTPUT;
+      let outFinal = hasOut ? ((okOut && okRel) ? info.output : UNKNOWN_OUTPUT) : 0;
       if (outFinal >= winFinal) outFinal = Math.max(1, Math.floor(winFinal * 0.1));
       return {
         window: winFinal,
@@ -105,7 +109,9 @@ export class Estimator {
         khatPrior: okPrior ? info.khatPrior : 1.0,
       };
     }
-    return info;
+    // v0.10.4 P1-B：缺 output 字段的合法条目补 0 返回——fits 的 window−output 预算与
+    // estimate() 返回值 output 字段都不吃 undefined（undefined 参减法产 NaN → fits 恒 false）
+    return hasOut ? info : { ...info, output: 0 };
   }
 
   _key(provider, model) {

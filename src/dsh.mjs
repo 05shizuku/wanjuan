@@ -1863,14 +1863,20 @@ export function apply(ctx, config = {}) {
         } catch {}
         // 用 estFinal（k̂ 校准 + 5% 偏置）做水位，比 estRaw 更保守
         // P1-A：分母减去 output reserve，与 estimator.fits 语义对齐（否则折叠偏晚约 output×0.95）
+        // v0.10.4 P1-B（官方 resolve_max_tokens 语义对齐）：deepseek-recipe 在客户端就拒绝
+        // prompt + max_tokens > context_limit（max_tokens 未指定默认：非思考 8192/思考 65536/
+        // 思考+max 档 131072；宿主配 defaultMaxTokens 时按配置）——prompt 安全线 = window − output。
+        // output 必须全额扣：旧 min(output, window×10%) 无条件钳对大输出预算模型把扣减砍掉大半
+        //（deepseek-flash output=256000, window=1048576 → 钳到 104857，95% 强折线 896533 越过
+        // 官方安全线 792576 达 103957 tok——真实越线后才折）。合法域（output < window）全额扣。
         // 已知边界：est.output 与 window 不同源（output 静态来自 models.json/学习文件，window 动态解析自宿主注册表）——
         // 未知模型 output 兜底 8192，对大窗口偏保守（折叠偏早方向，安全）
-        // v0.10.3 复审 W23（第 5 轮，三审 P3-6）：跨源组合防御——宿主注册表窗口收缩到
-        // < models.json output 时 usable=max(1,负)=1 → 每 turn 恒 emergency 全量折叠；
-        // 对齐 estimate.mjs okRel 同式钳 output ≤ window×10%（正常模型 output ≪ window×10%
-        // 不受影响；正常路径 128000/8192 数值逐位不变）
+        // v0.10.3 复审 W23（第 5 轮，三审 P3-6）防御保留、收紧到病态域：仅 output ≥ window
+        //（跨源组合：宿主注册表窗口收缩到 < 静态 output，usable=max(1,负)=1 → 每 turn 恒
+        // emergency 全量折叠）才钳 window×10%；与 estimate.mjs okRel 关系式（output<window
+        // 才合法）同界——病态组合下偏晚折叠优于死循环强折
         const rawOutput = Number.isFinite(est.output) && est.output > 0 ? est.output : 0;
-        const effOutput = Math.min(rawOutput, Math.floor(window * 0.1));
+        const effOutput = rawOutput < window ? rawOutput : Math.floor(window * 0.1);
         const usable = Math.max(1, window - effOutput);
         // v0.7 baseline 附加量模型：账面水位 = (estFinal + baseline) / usable——
         // estFinal 只含账本可见消息的估算，结构性开销（system/tools/挂载前历史）由 baseline 加法补上。
@@ -1918,7 +1924,7 @@ export function apply(ctx, config = {}) {
 
         const wmAction = classifyWaterMark(usageRatio); // v0.9.0-m5.7（复审 A-P3）：单次计算，消除同 turn 双调用
         if (wmAction === 'emergency') { // v0.9.0-m5.3：≥95%（阈值单点化于 gate.mjs）
-          plugin.pushLog('warn', `🚨 水位达到 ${(usageRatio * 100).toFixed(1)}%（模型 ${provider || '?'}/${model || '?'}，窗口 ${window}）！正在强制执行后台保护性折叠...`);
+          plugin.pushLog('warn', `🚨 水位达到 ${(usageRatio * 100).toFixed(1)}%（模型 ${provider || '?'}/${model || '?'}，窗口 ${window}−输出${effOutput}=${usable}）！正在强制执行后台保护性折叠...`);
           try {
             // v0.9.0-m5.6（复审 A-P2-3）：新鲜观测下 usageRatio 已被真实水位替换（emergency ⟹ 真实 ≥95%）；
             // 观测陈旧时账面可能受 k̂ 虚高影响——不改变保守折叠方向（可恢复 > 溢出 400），但打标可观测。

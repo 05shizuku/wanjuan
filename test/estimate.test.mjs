@@ -117,3 +117,42 @@ test('estimate：同一批 messages 两次调用 estRaw 一致（不因 Set 跨�
   assert.equal(r1.estRaw, r2.estRaw);
   assert.equal(r1.estRaw, 1100);
 });
+
+// ===== v0.10.4 P1-B：官方 resolve_max_tokens 输出预算语义（prompt + max_tokens ≤ context_limit）=====
+
+test('P1-B：缺 output 字段 → output=0（可用=window 回退旧口径，不猜 8192 不 degrade）', () => {
+  const models = { deepseek: { flash: { window: 1_048_576, khatPrior: 1.0 } } };
+  const warns = [];
+  const est = new Estimator({ models, onWarn: (m) => warns.push(m) });
+  const r = est.estimate({ messages: [{ cls: 'text', tok: 1000 }] }, { provider: 'deepseek', model: 'flash' });
+  assert.equal(r.output, 0, '缺字段补 0（不是 8192 猜测值）');
+  assert.equal(r.window, 1_048_576);
+  assert.ok(!est.getDegraded().includes('bad-model-entry'), '缺字段是合法形态，不应 degrade');
+  assert.ok(!warns.some((w) => w.includes('模型条目非法')), '缺字段不应告警');
+  // fits 预算 = window − 0 = window（旧口径：不扣输出预算）；BIAS 1.05：tok=998643 → estFinal=1048576
+  assert.equal(est.fits({ messages: [{ cls: 'text', tok: 998_643 }] }, { provider: 'deepseek', model: 'flash' }), true);
+  assert.equal(est.fits({ messages: [{ cls: 'text', tok: 998_644 }] }, { provider: 'deepseek', model: 'flash' }), false);
+});
+
+test('P1-B：deepseek 256K 输出预算全额扣——fits 边界钉在 792576（window−output 官方 prompt 安全线）', () => {
+  // 本机现实：deepseek-flash 宿主配 maxTokens=256000、窗口 1048576 → 安全线 792576
+  const models = { deepseek: { flash: { window: 1_048_576, output: 256_000, khatPrior: 1.0 } } };
+  const est = new Estimator({ models });
+  // k̂=1.0（n=0 走先验）、BIAS=1.05：estRaw=754834 → estFinal=ceil(754834×1.05)=792576
+  const reqOk = { messages: [{ cls: 'text', tok: 754_834 }] };
+  const reqOver = { messages: [{ cls: 'text', tok: 754_835 }] }; // estFinal=ceil(754835×1.05)=792577
+  assert.equal(est.estimate(reqOk, { provider: 'deepseek', model: 'flash' }).estFinal, 792_576);
+  assert.equal(est.fits(reqOk, { provider: 'deepseek', model: 'flash' }), true, 'estFinal=792576 ≤ 792576 放行');
+  assert.equal(est.estimate(reqOver, { provider: 'deepseek', model: 'flash' }).estFinal, 792_577);
+  assert.equal(est.fits(reqOver, { provider: 'deepseek', model: 'flash' }), false, 'estFinal=792577 > 792576 拒绝（越线一个 tok 即拒）');
+});
+
+test('P1-B：output ≥ window 病态条目仍兜底 8192 + degrade（跨源防御域不变）', () => {
+  const models = { t: { m: { window: 100_000, output: 256_000, khatPrior: 1.0 } } };
+  const warns = [];
+  const est = new Estimator({ models, onWarn: (m) => warns.push(m) });
+  const r = est.estimate({ messages: [{ cls: 'text', tok: 1000 }] }, { provider: 't', model: 'm' });
+  assert.equal(r.output, 8_192, '病态关系式（output≥window）兜底 UNKNOWN_OUTPUT');
+  assert.ok(est.getDegraded().includes('bad-model-entry'));
+  assert.ok(warns.some((w) => w.includes('模型条目非法')));
+});
