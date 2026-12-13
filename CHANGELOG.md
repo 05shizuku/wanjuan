@@ -3,6 +3,13 @@
 > 完整提交级历史见 `git log`；本文件按里程碑归纳用户可感知的变化。
 > 版本号规则：v0.x.y——x=里程碑族，y=批号；m5.N = M5 收尾的第 N 刀。
 
+## v0.10.4（2026-12-13，水位分母对齐官方 resolve_max_tokens 输出预算语义）
+
+- **水位分母全额扣输出预算（P1-B）**：deepseek-recipe 官方 `ConversationRequest::resolve_max_tokens` 在客户端就拒绝 `prompt + max_tokens > context_limit`（`max_tokens` 未指定默认：非思考 8192 / 思考 65536 / 思考+max 档 131072；宿主配 `defaultMaxTokens` 时按配置）——prompt 安全线 = 窗口 − 输出预算。旧 `min(output, window×10%)` 无条件钳对大输出预算模型把扣减砍掉大半：deepseek-flash（output=256000、window=1048576）被钳到 104857，95% 强折线 896533 越过官方安全线 792576 达 103957 tok——真实越线后才折。现合法域（output < window）全额扣；v0.10.3 W23 跨源组合防御保留、收紧到病态域（仅 output ≥ window 钳 window×10%，防 usable=1 每 turn 恒 emergency 死循环）。
+- **缺 output 字段条目回退旧口径**：models 表条目无 output 字段 → output=0（可用=窗口，行为同旧版），不再猜 8192、不再 degrade 告警；有值但非法（非有限/≤0/output ≥ window）仍兜底 8192 + loud（保守方向不变）。完全未知模型（不在表内）双兜底 {128000, 8192} 不变。
+- **emergency 日志窗口展示同步**：`窗口 ${window}` → `窗口 ${window}−输出${effOutput}=${usable}`（「窗口−输出预算=可用」口径）。
+- 新增 5 钉：estimate 缺字段=0 回退旧口径 / deepseek 256K fits 边界钉在 792576 / 病态组合兜底 8192 / dsh 层 850K 真实 input 全额扣口径 emergency（旧钳口径 90% 不折）/ 640K nudge 线绝对值（792576×0.8≈634061，旧钳口径 67.8% silent）。测试 350 → 355 全绿。
+
 ## v0.10.3（2026-12-11，独立子代理全量复审循环第 1 批）
 
 - **SEG_RE 段号 4 位下限**：`\d{4}` → `\d{4,}`——第 10000 卷起 5 位段文件名不被构造/replay/compact 识别（三处同源静默丢卷）；三处排序同步数值化；crash-child 与测试镜像同步。推翻 v0.10.2「SEG_RE 卷号理论极端」登记不修。

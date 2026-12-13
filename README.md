@@ -4,7 +4,7 @@
 >
 > 版本演进史见 [CHANGELOG.md](CHANGELOG.md)。
 
-[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-350%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
+[![version](https://img.shields.io/github/v/tag/05shizuku/wanjuan)](https://github.com/05shizuku/wanjuan/releases) [![tests](https://img.shields.io/badge/tests-355%20passing-brightgreen)](https://github.com/05shizuku/wanjuan/actions) [![node](https://img.shields.io/badge/node-%E2%89%A520-blue)](https://nodejs.org) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](#-license)
 
 **万卷** 是一个为 LLM 宿主（如 DeepSeek Harness）设计的**上下文压缩内核**。纯原生 Node.js ESM（>= 20），运行时零第三方依赖（唯一例外：Config schema 复用宿主同款 `@deepseek-ai/schemastery`，仅声明用，v0.9.0-m5.4a），以事件溯源（Event Sourcing）与「前缀纪律」为根基，解决长对话场景下的窗口爆炸与 KV 缓存失效问题。
 
@@ -13,7 +13,7 @@
 ```mermaid
 flowchart TB
     A["DSH 会话事件（多窗口）<br/>user/message · assistant/message · tool/result"] --> B["每会话独立账本<br/>append-only JSONL · 突变走 mut 吸收"]
-    B --> C{"turn/end 水位检查<br/>estFinal ÷ 窗口（动态解析）"}
+    B --> C{"turn/end 水位检查<br/>estFinal ÷（窗口−输出预算）（动态解析）"}
     C -- "≥95%" --> D["自动折叠<br/>显式 ids · 保尾 20 条 · seqSpan 入档"]
     C -- "≥80%" --> E["提醒（日志）：点名可折区间"]
     D --> F["桥接宿主 compactRegion<br/>signal 可中止 · 超时兜底 · 崩溃锁自愈"]
@@ -46,7 +46,7 @@ flowchart TB
 
 ### M3 的两个关键修正
 
-- **`estimator.estRaw` 不是方法**：它是 `estimate()` 返回值的字段。水位 = `（estFinal + baseline）÷（窗口 − output reserve）`，其中 `estFinal = estRaw × k̂ × 1.05`，baseline 为结构性开销附加量（v0.7 交付）；30 分钟内有真实 usage 观测时以真实 input 为准（观测 > 预测）。k̂ 用真实 usage 做按模型 EMA 校准（α=0.2，半衰期约 3 样本、约 15 轮收敛；5 个样本后脱离先验），入档可观测。
+- **`estimator.estRaw` 不是方法**：它是 `estimate()` 返回值的字段。水位 = `（estFinal + baseline）÷（窗口 − output reserve）`，其中 `estFinal = estRaw × k̂ × 1.05`，baseline 为结构性开销附加量（v0.7 交付）；output reserve 全额扣（v0.10.4 对齐官方 `resolve_max_tokens` 语义：prompt + max_tokens ≤ context_limit，仅 output ≥ window 病态跨源组合钳 window×10% 防死循环）；30 分钟内有真实 usage 观测时以真实 input 为准（观测 > 预测）。k̂ 用真实 usage 做按模型 EMA 校准（α=0.2，半衰期约 3 样本、约 15 轮收敛；5 个样本后脱离先验），入档可观测。
 - **宿主消息 ID 是 UUID**：字典序 ≠ 时间序（实测不单调）。折叠一律走**显式 ids 列表**，绝不传 range 端点——`ledger.recordFold`、`compressor.compress`、`wj_compress` 工具三处齐备。
 
 ### M3.5 为什么桥接宿主 compaction，而不是自己改请求
@@ -93,7 +93,7 @@ flowchart TB
 - **桥接超时兜底**：宿主摘要挂死 180s（`bridgeTimeoutMs` 可调）转瞬态失败，不永久阻塞手动路径。
 - **自包含依赖**：bundle patch 自动启用宿主 `compaction-basic`（纯 ASCII patch 文件，防编码事故），安装即完整。
 - **启动环境探针**：压缩服务缺失时启动即大字报警，绝不静默待机。
-- **防弹测试**：350 个自动化测试用例（含大量失败注入 + 宿主边界模糊测试），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
+- **防弹测试**：355 个自动化测试用例（含大量失败注入 + 宿主边界模糊测试），`node --test` 全绿（用例数由 bundle 卫生测试自动比对 README 三处声明，防漂移）。
 - **账本 append 无 fsync 的取舍（v0.7.7 明示；v0.9.0-m5.9 权衡评估定案）**：断电最多丢尾部事件；块原文（raw）带 fsync 永远完整；重启后由指纹探针从宿主表面重建。评估（量级估算）：给每条 append 加 fsync ≈ 0.5-2ms/事件（10 万事件会话累积 50-200s 阻塞，不可接受），WAL 组提交可解但复杂度不成比例——现状四层各自匹配恢复语义（①账本 append 数据面：丢尾部→回溯重建兜底；②raw/meta/compact 原文面：已 fsync；③requests 遥测面：可丢；④wanjuan.log 审计面：可丢），维持现状。
 
 ## 🧩 已知未接线（预留模块）
@@ -146,7 +146,7 @@ flowchart TB
 ```bash
 # 获取代码并自检
 git clone https://github.com/05shizuku/wanjuan.git
-cd wanjuan && npm test        # 预期 350 个用例全绿
+cd wanjuan && npm test        # 预期 355 个用例全绿
 
 # 挂进 DSH profile（junction/软链到 profile 的 node_modules）
 # Windows: mklink /J "<profile>\node_modules\wanjuan" "<本仓库>"

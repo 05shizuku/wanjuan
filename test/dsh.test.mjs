@@ -1213,6 +1213,65 @@ test('P1-A：水位分母减 output reserve——与 estimator.fits 语义对齐
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ===== v0.10.4 P1-B：官方 resolve_max_tokens 输出预算语义（prompt + max_tokens ≤ context_limit）=====
+// 本机现实：deepseek-flash 宿主配 maxTokens=256000、窗口 1048576 → prompt 安全线 792576。
+// 旧 min(output, window×10%) 钳把 256000 砍到 104857：95% 强折线 896533 越过安全线 103957 tok。
+
+test('P1-B：水位分母全额扣 256K 输出预算——850K 真实 input 越官方安全线即 emergency（旧 10% 钳口径 90% 不折）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-p1b-emg-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    // 宿主注册表：window=1048576 + defaultMaxTokens=256000（M3.6 学习链路同款形状）
+    ctx.llm = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 1_048_576 }, defaultMaxTokens: 256_000 }),
+    };
+    apply(ctx, { dir, shadowMode: false });
+    for (let i = 1; i <= 30; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: 1000 + i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: 1000 } });
+    }
+    // assistant 带 usage：provider/model 探测 + 触发窗口预热（learned merge output=256000）
+    eventHandlers['session/event']({ type: 'assistant/message', sessionId: 's1', seq: 31, time: 2000,
+      data: { message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'flash' }, content: [] },
+        usage: { inputTokens: 31_000, cacheReadTokens: 0 } } });
+    await new Promise((r) => setImmediate(r)); // 等预热
+    // 真实观测 850000：全额扣分母 1048576−256000=792576 → 107.2% ≥ 95% emergency
+    //（旧 10% 钳口径分母 943719 → 90.06% 不折——本钉守住全额扣语义）
+    ctx._wj._lastRealInput.set('s1', { input: 850_000, t: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1, reason: { kind: 'completed' } } });
+    const wj = ctx._wj.getOrCreate('s1').wj;
+    assert.ok(wj.ledger.blocks.size >= 1, '全额扣 output 后 850K/792576=107.2% 应 emergency 强折');
+    assert.ok(ctx._wj.logs.some((l) => l.msg.includes('窗口 1048576−输出256000=792576')), 'emergency 日志应展示 窗口−输出=可用');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('P1-B：80% nudge 线绝对值 = (window−output)×0.8——640K 真实 input 新口径产出 nudge（旧 10% 钳口径 67.8% silent）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-p1b-nudge-'));
+  try {
+    const { ctx, eventHandlers } = freshCtx(dir);
+    ctx.llm = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 1_048_576 }, defaultMaxTokens: 256_000 }),
+    };
+    apply(ctx, { dir, shadowMode: false });
+    // 6 条大消息（候选池 30K ≥ minSize 10K）+ 24 条小消息 = 30 条 > TAIL_RETENTION 20
+    for (let i = 1; i <= 30; i++) {
+      eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i, time: 1000 + i,
+        data: { id: `u${String(i).padStart(2, '0')}`, role: 'user', content: `m${i}`, tok: i <= 6 ? 5000 : 10 } });
+    }
+    eventHandlers['session/event']({ type: 'assistant/message', sessionId: 's1', seq: 31, time: 2000,
+      data: { message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'flash' }, content: [] },
+        usage: { inputTokens: 30_100, cacheReadTokens: 0 } } });
+    await new Promise((r) => setImmediate(r)); // 等预热
+    // 真实观测 640000：全额扣分母 792576 → 80.75% ≥ 80% → nudge
+    //（旧 10% 钳口径分母 943719 → 67.8% silent 不产出——80% 线绝对值 792576×0.8≈634061 之下静默）
+    ctx._wj._lastRealInput.set('s1', { input: 640_000, t: Date.now() });
+    eventHandlers['session/event']({ type: 'turn/end', sessionId: 's1', seq: 99, time: 9999, data: { turn: 1, reason: { kind: 'completed' } } });
+    const pending = ctx._wj._pendingNudge.get('s1');
+    assert.ok(pending, '80.75%（≥80%）应产出 pending nudge');
+    assert.ok(pending.candidateIds.length > 0, '候选区间应记录');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('M4.5：启动环境探针——压缩服务缺失时大字报警', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wj-dsh-'));
   try {
