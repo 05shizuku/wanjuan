@@ -1593,7 +1593,7 @@ test('v0.6.31：水位止血——clipped-k̂ 虚高被真实 input 纠偏，不
       data: { message: { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 't', model: 'm' }, content: [] }, usage: { inputTokens: 616400 } } });
     const calib = ctx._wj.getOrCreate('s1').wj.estimator.calib.get('["t","m"]');
     assert.equal(calib.khatObserved, 1.0, 'v0.7 baseline 吸收结构缺口后 k̂ 回归 1.0（不再钳 5.0）');
-    assert.equal(ctx._wj._sessionBaseline.get('s1').baseline, 616379, 'baseline = input − estRaw（含 a1 的 1 tok，结构性开销 616379）');
+    assert.equal(ctx._wj._sessionBaseline.get('s1').baseline, 616380, 'baseline = 616400 − 20。当前 a1 是输出，只计入下一次请求');
     // ② 账本涨到 ~200K（真实 input 仍 616K ≈ 62%，无新观测）
     for (let i = 2; i <= 43; i++) {
       eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: i + 1, time: 1000 + i,
@@ -3327,7 +3327,9 @@ test('v0.10.2 R6：_autoReconcile 会话快照——sidOverride 限流键与补�
     wjA.compressor.compress({ ids: ['m1'], summary: '块A', srcTok: 10, sumTok: 3, tier: 1, seqSpan: [1, 1] });
     // 模拟 foldBridge 链 settle 后会话已切到 B：显式传发起会话快照
     ctx._wj._currentSessionId = 'sB';
-    ctx._wj._lastHostSession = { surface: { nodes: [1] }, eventAt: (q) => ({ type: 'user/message', seq: q, data: {} }) };
+    ctx._wj._hostSessions.set('sA', { id: 'sA', surface: { nodes: [1] },
+      eventAt: (q) => ({ type: 'user/message', seq: q, data: {} }) });
+    ctx._wj._lastHostSession = { id: 'sB' };
     await ctx._wj._autoReconcile('sA');
     assert.ok((ctx._wj._lastAutoReconcileMap.get('sA') ?? 0) > 0, '限流键应归发起会话 sA');
     assert.equal(ctx._wj._lastAutoReconcileMap.get('sB'), undefined, '不得占用 B 的限流额度');

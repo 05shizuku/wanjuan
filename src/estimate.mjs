@@ -206,13 +206,19 @@ export class Estimator {
   }
 
   observeUsage({ provider, model, usageInputTokens, estRaw, baseline = 0 }) {
-    if (!(estRaw > 0)) {
+    // 只读会话也可能绑定写入者的共享 Map，须在更新 EMA 前拦截。
+    if (this.readOnly) return false;
+    if (!Number.isFinite(baseline) || baseline < 0) {
+      this._degrade('bad-baseline');
+      return false;
+    }
+    if (!Number.isFinite(estRaw) || estRaw <= 0) {
       // 复审 R11（片C2 ②）：warn 按种类节流（数值拒绝的 key 无限，逐条会刷屏）
       if (!this._estRawRejWarned) { this._estRawRejWarned = true; this._warn(`khat 更新被拒: estRaw=${estRaw}`); }
       this._degrade('bad-est-raw');
       return false;
     }
-    if (!(usageInputTokens > 0)) {
+    if (!Number.isFinite(usageInputTokens) || usageInputTokens <= 0) {
       if (!this._usageRejWarned) { this._usageRejWarned = true; this._warn(`khat 更新被拒: usage=${usageInputTokens}`); }
       this._degrade('bad-usage');
       return false;
@@ -238,7 +244,6 @@ export class Estimator {
     // v0.7.9 P1-2：节流落盘（30s）；v0.9.0-m5.6 复审 R-P3-4：readOnly 标志落实——
     // 只读实例不落 k̂ 校准（此前 dsh 设了标志但此处不读，直用 API 会绕过只读契约）
     if (this.calibFile && !this.readOnly && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000) {
-      this._calibLastSave = Date.now();
       try {
         const obj = { version: 1, records: {} }; // v0.9.0-m5.11（B-P1-1）：wrapped 格式落盘（version 为迁移入口）
         // R13-P3-6：跨会话并发落盘合并——先并入盘上他会话的新样本（本会话内存不含的键），
@@ -258,7 +263,14 @@ export class Estimator {
               obj.records[k] = (mine && Number.isInteger(mine.n) && mine.n >= v.n) ? mine : v;
             }
           }
-        } catch {}
+        } catch (e) {
+          // 临时读失败时禁止以不完整的内存视图覆盖整个文件。损坏的 JSON 可由校准重建。
+          if (e?.code !== 'ENOENT' && !(e instanceof SyntaxError)) {
+            this._degrade('calib-unreadable');
+            this._warn('校准文件暂不可读，跳过本次写入：' + e.message);
+            return true;
+          }
+        }
         // 复审 R24（外部审核 S1 P2）：内存条目同样按 n 优胜——仅 n ≥ 盘上时覆盖
         for (const [k, v] of this.calib) {
           const diskRec = obj.records[k];
@@ -271,11 +283,12 @@ export class Estimator {
         try {
           writeFileSync(tpath, JSON.stringify(obj), 'utf8');
           renameSync(tpath, this.calibFile);
+          this._calibLastSave = Date.now(); // 仅成功后节流，失败时下一条允许重试
         } catch (e) {
           // 复审 R10（片C P3-2）：唯一名 tmp 写失败即时清理（防磁盘垃圾累积；
           // Store 构造期 >1h 清扫兜底，此处不留到下次）。
           // 复审 R16（H2 P3）：写失败 loud——磁盘满/EPERM（Windows 占用）静默中断会让
-          // 重启回先验且零信号（_calibLastSave 已提前更新，节流放大静默）
+          // 重启回先验且零信号
           try { unlinkSync(tpath); } catch {}
           try { this._warn(`k̂ 校准落盘失败：${e?.message ?? e}`); } catch {}
         }

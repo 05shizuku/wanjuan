@@ -125,7 +125,7 @@ export class NudgeManager {
     return true;
   }
 
-  buildNudgeMessage(candidates, currentTurn) {
+  buildNudgeMessage(candidates, currentTurn, tokenizerCtx) {
     const validCandidates = candidates.filter(c => this.shouldNudge(c.range, currentTurn));
     if (validCandidates.length === 0) return null;
     // R15-P2-6：渲染上限——真机一轮 57 个候选全量渲染出 ~9KB 提醒消息（UUID 行 + 全量
@@ -144,7 +144,7 @@ export class NudgeManager {
     return {
       id: `wj-nudge-${currentTurn}`,
       cls: 'sys',
-      tok: estimateTok(text),
+      tok: estimateTok(text, tokenizerCtx),
       content: text,
     };
   }

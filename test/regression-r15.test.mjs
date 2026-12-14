@@ -101,6 +101,9 @@ test('R15-P2-1/P2-4：calib 60s 节流生效 + observeUsage 降级标记落进�
     const usageEvent = (i, input) => ({ type: 'assistant/message', sessionId: 's1', seq: i, time: i,
       data: { message: { id: `a${i}`, role: 'assistant', content: `回复${i}`, tok: 5, source: { provider: 'p', model: 'm' } },
         usage: { inputTokens: input, cacheReadTokens: 0 } } });
+    // 本次输出不再算入 prompt，显式提供 5 tok 的输入以触发同一裁剪分支。
+    eventHandlers['session/event']({ type: 'user/message', sessionId: 's1', seq: 0, time: 0,
+      data: { id: 'u', role: 'user', content: '输入', tok: 5 } });
     eventHandlers['session/event'](usageEvent(1, 10_000));
     const calibPath = join(ctx._wj.getOrCreate('s1').sid, 'calib.json');
     assert.ok(ctx._wj._calibSavedAt.has('s1'), '节流状态挂在实例上（R15-P2-1：旧写法写入即弃）');
@@ -137,10 +140,11 @@ test('R15-P1-1：wj_decompress 预算闸门——超预算显式截断并指路 
     const res = await t.handler({ blockId });
     const parsed = JSON.parse(res.content[0].text);
     assert.equal(parsed.截断, true, '应显式标记截断');
-    assert.equal(parsed.恢复条数, 24, `预算 24K tok / 每条 1000 tok → 前 24 条（实际 ${parsed.恢复条数}）`);
-    assert.equal(parsed.未返回条数, 16, '40 - 24 = 16 条未返回');
+    assert.equal(parsed.恢复条数, 23, '24 条纯正文正好 24K，加入 JSON 包装后只能容纳 23 条');
+    assert.ok(estimateTok(res.content[0].text) <= 24_000, '完整交付文本不超预算');
+    assert.equal(parsed.未返回条数, 17);
     assert.ok(String(parsed.说明).includes('预算截断') && String(parsed.说明).includes('file'), '截断披露 + file 模式逃生口');
-    assert.ok(Array.isArray(parsed.原文) && parsed.原文.length === 24, '原文数组与披露一致');
+    assert.deepEqual(parsed.原文.map(m => m.id), Array.from({ length: 23 }, (_, i) => 'm' + (i + 1)));
     assert.ok(String(parsed.说明).includes('档案'), '档案免责声明保留（v0.8.2）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
