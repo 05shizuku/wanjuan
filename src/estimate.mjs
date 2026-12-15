@@ -75,7 +75,9 @@ export class Estimator {
     // 各字段独立兜底，保留合法部分
     // 复审 R11（片E1a P3）：okWin 加实用下界 1024——病态小 window（0<w≤2）让交叉复检
     // 兜底 outFinal=1 → fits 预算 ≤0 恒折
-    const okWin = Number.isFinite(info.window) && info.window >= 1024;
+    // v0.10.4 复审 W33（第 10 批，深审 #11）：上界钳 2^21——1e15 级手编窗口放行让 usable
+    // 天文数字 → 水位永不触发（fail-open）；真实模型上限约 2M，域外按垃圾走 128K 兜底
+    const okWin = Number.isFinite(info.window) && info.window >= 1024 && info.window <= 2 ** 21;
     // v0.10.4 P1-B：缺 output 字段合法 → output=0（可用=window，回退旧口径，不猜 8192 不
     // degrade）——官方 resolve_max_tokens 语义下 output 预算未知时按全额窗口计 prompt 线；
     // 有值但非法（非有限/≤0）才走兜底 8192（保守方向不变）
@@ -243,7 +245,12 @@ export class Estimator {
     this.calib.set(key, rec);
     // v0.7.9 P1-2：节流落盘（30s）；v0.9.0-m5.6 复审 R-P3-4：readOnly 标志落实——
     // 只读实例不落 k̂ 校准（此前 dsh 设了标志但此处不读，直用 API 会绕过只读契约）
-    if (this.calibFile && !this.readOnly && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000) {
+    // v0.10.4 复审 W35（第 10 批，深审 #4）：连续失败退避——「失败后下一条立即补写」
+    // 是 v0.10.4 的有意语义（瞬时失败不丢样本，context-consistency 钉），保留；
+    // 连续失败 ≥2 次判定为持续故障（磁盘满/EPERM）→ 退避 5 分钟，防每条样本
+    // 全量读盘+写 tmp+warn 刷屏。成功即清零计数。
+    if (this.calibFile && !this.readOnly && Date.now() - (this._calibLastSave ?? 0) > 30 * 1000
+      && ((this._calibFailCount ?? 0) < 2 || Date.now() - (this._calibFailAt ?? 0) > 5 * 60 * 1000)) {
       try {
         const obj = { version: 1, records: {} }; // v0.9.0-m5.11（B-P1-1）：wrapped 格式落盘（version 为迁移入口）
         // R13-P3-6：跨会话并发落盘合并——先并入盘上他会话的新样本（本会话内存不含的键），
@@ -251,6 +258,7 @@ export class Estimator {
         // 复审 R24（外部审核 S1 P2）修正：同键合并改按 n 优胜——「内存更新鲜」假设在
         // attach 瞬时读失败（本实例空 Map）或跨进程时钟差下不成立，曾把盘上 n=20 覆盖
         // 回 n=1（持久化损毁）；n 大者保留（EMA 状态不可算术合并，样本多者信息量大）
+        let calibCorrupt = false; // v0.10.4 复审 W34：盘上损坏标记（写回前备份原文）
         try {
           const disk = JSON.parse(readFileSync(this.calibFile, 'utf8'));
           const src = (disk && typeof disk === 'object' && disk.records && typeof disk.records === 'object') ? disk.records : disk;
@@ -264,8 +272,13 @@ export class Estimator {
             }
           }
         } catch (e) {
-          // 临时读失败时禁止以不完整的内存视图覆盖整个文件。损坏的 JSON 可由校准重建。
-          if (e?.code !== 'ENOENT' && !(e instanceof SyntaxError)) {
+          // 临时读失败时禁止以不完整的内存视图覆盖整个文件。
+          // v0.10.4 复审 W34（第 10 批，深审 #5）：SyntaxError（盘上截断/损坏）此前放行
+          // 空表写回 = 可人工恢复的前段校准永久丢失，与 attach 侧「loud+不注册等自愈」矛盾
+          // ——改为先备份原文（.corrupt-<ts>）再写回，损坏现场可人工抢救。
+          if (e instanceof SyntaxError) {
+            calibCorrupt = true;
+          } else if (e?.code !== 'ENOENT') {
             this._degrade('calib-unreadable');
             this._warn('校准文件暂不可读，跳过本次写入：' + e.message);
             return true;
@@ -276,6 +289,11 @@ export class Estimator {
           const diskRec = obj.records[k];
           obj.records[k] = (diskRec && Number.isInteger(diskRec.n) && diskRec.n >= v.n) ? diskRec : v;
         }
+        // v0.10.4 复审 W34：写回前备份损坏原文（.corrupt-<ts>）——截断 JSON 中可人工
+        // 恢复的前段校准不再被空表静默覆盖；备份失败不阻断写回（自愈优先）
+        if (calibCorrupt) {
+          try { renameSync(this.calibFile, `${this.calibFile}.corrupt-${Date.now()}`); } catch {}
+        }
         // 复审 R9（片A P2-1）：tmp 名唯一化——对齐 store.writeBlock 范式
         //（Date.now-pid-rand）。固定名在多写者（防御纵深：根锁理论上挡住跨进程，
         // 同进程同步串行无竞态）下互相截断同一名，撕裂落盘整表回先验
@@ -284,12 +302,15 @@ export class Estimator {
           writeFileSync(tpath, JSON.stringify(obj), 'utf8');
           renameSync(tpath, this.calibFile);
           this._calibLastSave = Date.now(); // 仅成功后节流，失败时下一条允许重试
+          this._calibFailCount = 0; // W35：写成功即清失败计数
         } catch (e) {
           // 复审 R10（片C P3-2）：唯一名 tmp 写失败即时清理（防磁盘垃圾累积；
           // Store 构造期 >1h 清扫兜底，此处不留到下次）。
           // 复审 R16（H2 P3）：写失败 loud——磁盘满/EPERM（Windows 占用）静默中断会让
           // 重启回先验且零信号
           try { unlinkSync(tpath); } catch {}
+          this._calibFailAt = Date.now(); // W35：连续 ≥2 次失败后退避 5 分钟
+          this._calibFailCount = (this._calibFailCount ?? 0) + 1;
           try { this._warn(`k̂ 校准落盘失败：${e?.message ?? e}`); } catch {}
         }
       } catch {}

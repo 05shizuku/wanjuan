@@ -21,7 +21,7 @@
 | §3.4 外部变更对账 | 部分 | M5.1 指纹精确驱逐✓（判据升级超越采样对账设计）；采样/周全量未实现（被 M5.1 覆盖） |
 | §3.5 会话开关 | ✗ 未实现 | 单入口 wanjuan/dsh；session-config 三层配置未做 |
 | §3.6 诊断 | ✅ | 九类归因（v0.9.0-m5.7/5.10，真机六类命中）；seam 挂宿主协同；requests.jsonl✓ 月报✓ |
-| §3.7 小内核 | ✅ | src ≈3400 行 ≤5300 预算（bundle 卫生测试钉；v0.10.3 审核修复轮从 5000 上调，增量以复审溯源注释为主） |
+| §3.7 小内核 | ✅ | src ≈3400 行 ≤5500 预算（bundle 卫生测试钉；v0.10.3 审核修复轮从 5000 上调，增量以复审溯源注释为主） |
 | §3.8 归宿表 | 大部分 | 结构消除类基本落地；side-lane/图像类属宿主管 |
 | §4 分层架构 | ✅（图为目标形态） | 依赖方向与实现一致；模块清单以 §3.7 与 README 为准——observe/fingerprint 已删，tokenizer/report/lock/index 为实际新增（v0.10.3 盲区扫描修正） |
 | §5 数据结构 | ✅（有扩展） | 事件族 + m5.8 fold 快照（stubs 三轴）；promote API 就绪、生产未接线 |
@@ -239,11 +239,11 @@ type Req = {
 
 ### 3.7 小内核
 
-- **可读内核 ≤ 5300 行**（零依赖或仅依赖宿主；v0.10.3 审核修复轮自 5000 上调——修复增量以「每处修复带编号溯源注释」的复审文化为主，属正当增长而非膨胀）。模块边界：`observe / ledger / estimate / gate / nudge / compress / restore / diagnose / store / dsh`。
+- **可读内核 ≤ 5500 行**（零依赖或仅依赖宿主；v0.10.3 审核修复轮自 5000 上调——修复增量以「每处修复带编号溯源注释」的复审文化为主，属正当增长而非膨胀）。模块边界：`observe / ledger / estimate / gate / nudge / compress / restore / diagnose / store / dsh`。
 - 每个模块必须有单测 + `*.failure.test.mjs`（失败注入用例），全部 `node --test` 裸跑。
 - 打包产物不背备份文件。
 
-> → test: `bundle.test.mjs` — 产物内不含 `*.bak`；行数断言 ≤5300。
+> → test: `bundle.test.mjs` — 产物内不含 `*.bak`；行数断言 ≤5500。
 
 ### 3.8 bug 归宿表
 

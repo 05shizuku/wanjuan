@@ -4,7 +4,11 @@ import { join } from 'node:path';
 const reserved = new Set(['__proto__', 'constructor', 'prototype']);
 const validKey = k => typeof k === 'string' && !reserved.has(k);
 const table = v => v && typeof v === 'object' && !Array.isArray(v);
-const validWindow = w => Number.isSafeInteger(w) && w >= 1024;
+// v0.10.4 复审 W33（第 10 批，深审 #11）：上界钳——1e15 级手编窗口放行会让 usable 天文
+// 数字 → 水位永不触发（fail-open）；真实模型上限约 2M（2^21），域外按垃圾走兜底。
+// 三处同族（model-windows validWindow / estimate okWin / dsh hostWindow）统一。
+const WINDOW_MAX = 2 ** 21;
+const validWindow = w => Number.isSafeInteger(w) && w >= 1024 && w <= WINDOW_MAX;
 
 export const modelKey = (provider, model) => JSON.stringify([provider ?? '', model ?? '']);
 
@@ -62,6 +66,23 @@ export class ModelWindows {
       renameSync(tmp, this.path);
     } catch (e) {
       if (tmp) try { unlinkSync(tmp); } catch {}
+      // v0.10.4 复审 W34（第 10 批，深审 #8）：盘上 JSON 损坏此前令所有 save 永久失败、
+      // 学习表停更且无自愈——备份原文（.corrupt-<ts>）后以内存视图（defaults+本次 merge）
+      // 重建；learned 表可从宿主重解析，备份留人工恢复。重建失败仍 loud。
+      // 注意：本次 entry 只 merge 进了 disk 视图（read 已抛），重建前须并入 this.models
+      if (e instanceof SyntaxError) {
+        try { renameSync(this.path, this.path + '.corrupt-' + Date.now()); } catch {}
+        try {
+          merge(this.models, provider, model, entry);
+          const t2 = this.path + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+          writeFileSync(t2, JSON.stringify(this.models, null, 2), 'utf8');
+          renameSync(t2, this.path);
+          return;
+        } catch (e2) {
+          this.log('warn', 'M3.6：损坏学习表重建失败：' + (e2?.message ?? e2));
+          return;
+        }
+      }
       this.log('warn', 'M3.6：学习窗口落盘失败：' + e.message);
     }
   }

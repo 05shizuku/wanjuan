@@ -1663,7 +1663,11 @@ export function apply(ctx, config = {}) {
           if (switched || !sameModel(plugin._sessionBaseline.get(sessionId), provider, model)) plugin._sessionBaseline.delete(sessionId);
           if (switched || !sameModel(plugin._lastRealInput.get(sessionId), provider, model)) plugin._lastRealInput.delete(sessionId);
           plugin._lastUsageRecord.set(sessionId, { ...current, t: Date.now() });
-          plugin.modelWindows.warmup(ctx, provider, current.model);
+          // v0.10.4 复审 W37（第 10 批，深审 P2）：readOnly 闸门恢复——旧 warmupModelWindow
+          // 调用点有 `if (!plugin.readOnly)`（v0.8.0 不变量「只读实例不写模型自学习/窗口
+          // 缓存」），重构时丢失；只读实例经 warmup 成功路径 save() 会并发写共享
+          // models.learned.json（根锁在别的进程）
+          if (!plugin.readOnly) plugin.modelWindows.warmup(ctx, provider, current.model);
         }
         if (ev.data?.usage) recordUsage(wj, ev.data.usage, provider, model, sessionId, ev.seq, replyId);
       } else if (ev.type === 'tool/result') {
@@ -1755,7 +1759,19 @@ export function apply(ctx, config = {}) {
         // 已知盲区（复审 R8-P3-2）：≤20 条的会话不建切窗基线、不预警——小会话跨量级切窗损失小，设计可接受
         let foldBridge = null; // 本轮折叠的宿主桥接 promise（供自动补桥排队；上移使小会话早退也能排队）
         if (activeMsgs.length <= TAIL_RETENTION) {
-          plugin._pendingNudge.delete(sessionId); // 没有可折区间，清掉旧菜单
+          // v0.10.4 复审 W38（第 10 批，深审 P3）：早退清菜单补 reject 记账——injectedAt
+          // 已设的未响应菜单直接 delete 会绕过 3-strike 降频（与 W5 设计相悖）。触发面窄
+          //（账本重置/目录重映射残留、全批次失败后被外力缩短），一行补齐语义闭环。
+          const staleSmall = plugin._pendingNudge.get(sessionId);
+          if (staleSmall) {
+            if (staleSmall.injectedAt !== undefined && (staleSmall.candidates?.length ?? 0) > 0) {
+              try {
+                wj.nudge.recordRejectCandidates(staleSmall.candidates, ev.data?.turn ?? plugin._turnCounters?.get(sessionId) ?? 0);
+                plugin.pushLog('log', `[nudge] 会话缩至 ≤${TAIL_RETENTION} 条——未响应旧菜单已记 reject 并清除`);
+              } catch (e) { plugin.pushLog('warn', `[nudge] 小会话清账失败：${e.message}`); }
+            }
+            plugin._pendingNudge.delete(sessionId);
+          }
           // 复审 R10（片B P3）：小会话早退不再连带跳过自动补桥——历史折叠块的补桥
           // 不因当前活跃消息少而停摆（此前仅冷启动/手动路径可补）
           Promise.resolve(foldBridge).then(() => plugin._autoReconcile?.(sessionId)).catch(() => {});
@@ -1772,7 +1788,9 @@ export function apply(ctx, config = {}) {
         // 复审 R27（W2 F3）：host 源窗口与 models.json 同款防线（okWin ≥1024 下界）——
         // 宿主注册表病态小窗口（0<w≤8192）曾让 usable=1 → 天文水位恒强折（真实水位个位数
         // 百分比复现），且双源校验不一致
-        const hostWindow = wEntry && Number.isFinite(wEntry.w) && wEntry.w >= 1024 ? wEntry.w : undefined;
+        // v0.10.4 复审 W33：同款上界钳 2^21（与 model-windows/estimate 三处同族）——1e15 级
+        // 窗口放行让 usable 天文数字 → 水位永不触发（fail-open）
+        const hostWindow = wEntry && Number.isFinite(wEntry.w) && wEntry.w >= 1024 && wEntry.w <= 2 ** 21 ? wEntry.w : undefined;
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
           : (est.window && est.window > 0 ? est.window : CONTEXT_WINDOW);
