@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { WINDOW_MAX } from './model-windows.mjs';
 // src/estimate.mjs
 const BIAS = 1.05;
 const PRIOR_WEIGHT_M = 5;
@@ -77,7 +78,8 @@ export class Estimator {
     // 兜底 outFinal=1 → fits 预算 ≤0 恒折
     // v0.10.4 复审 W33（第 10 批，深审 #11）：上界钳 2^21——1e15 级手编窗口放行让 usable
     // 天文数字 → 水位永不触发（fail-open）；真实模型上限约 2M，域外按垃圾走 128K 兜底
-    const okWin = Number.isFinite(info.window) && info.window >= 1024 && info.window <= 2 ** 21;
+    // W39（第 11 批，复审 #2）：常量从 model-windows 导入共享，防三处字面漂移
+    const okWin = Number.isFinite(info.window) && info.window >= 1024 && info.window <= WINDOW_MAX;
     // v0.10.4 P1-B：缺 output 字段合法 → output=0（可用=window，回退旧口径，不猜 8192 不
     // degrade）——官方 resolve_max_tokens 语义下 output 预算未知时按全额窗口计 prompt 线；
     // 有值但非法（非有限/≤0）才走兜底 8192（保守方向不变）
@@ -261,6 +263,9 @@ export class Estimator {
         let calibCorrupt = false; // v0.10.4 复审 W34：盘上损坏标记（写回前备份原文）
         try {
           const disk = JSON.parse(readFileSync(this.calibFile, 'utf8'));
+          // v0.10.4 复审 W39（第 11 批，复审 #4b）：形状错（合法 JSON 但非对象——数组/标量）
+          // 与截断 SyntaxError 同策略备份——裸 legacy map（旧格式）是合法兼容形态不触发
+          if (!disk || typeof disk !== 'object' || Array.isArray(disk)) calibCorrupt = true;
           const src = (disk && typeof disk === 'object' && disk.records && typeof disk.records === 'object') ? disk.records : disk;
           if (src) for (const [k, v] of Object.entries(src)) {
             // 复审 R11（片C2 ②）：并入前套用 attach 同款形状/域校验——坏条目不再原样

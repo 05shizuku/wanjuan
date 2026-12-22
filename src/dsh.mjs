@@ -13,7 +13,7 @@ import { LockManager } from './lock.mjs'; // v0.8.0 根锁
 import z from '@deepseek-ai/schemastery'; // v0.9.0-m5.4a：Config schema 用宿主同款 schemastery（3.19.0）
 import { classifyWaterMark } from './gate.mjs'; // v0.9.0-m5.3：水位→动作分类（阈值单点化）
 import { estimateTok } from './tokenizer.mjs';
-import { ModelWindows, modelKey } from './model-windows.mjs';
+import { ModelWindows, modelKey, WINDOW_MAX } from './model-windows.mjs';
 
 export const name = 'wanjuan';
 // compaction：M3.5 真实上下文接管必需。宿主访问控制要求先声明 inject
@@ -1790,7 +1790,8 @@ export function apply(ctx, config = {}) {
         // 百分比复现），且双源校验不一致
         // v0.10.4 复审 W33：同款上界钳 2^21（与 model-windows/estimate 三处同族）——1e15 级
         // 窗口放行让 usable 天文数字 → 水位永不触发（fail-open）
-        const hostWindow = wEntry && Number.isFinite(wEntry.w) && wEntry.w >= 1024 && wEntry.w <= 2 ** 21 ? wEntry.w : undefined;
+        // W39（第 11 批，复审 #2）：常量共享防漂移
+        const hostWindow = wEntry && Number.isFinite(wEntry.w) && wEntry.w >= 1024 && wEntry.w <= WINDOW_MAX ? wEntry.w : undefined;
         const window = (typeof hostWindow === 'number' && hostWindow > 0)
           ? hostWindow
           : (est.window && est.window > 0 ? est.window : CONTEXT_WINDOW);
