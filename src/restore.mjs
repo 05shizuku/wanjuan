@@ -115,6 +115,12 @@ export class Restorer {
     // RAW_CORRUPT_LINE 拿不到路径，行为不一致且多 16MiB 解析开销）
     if (mode === 'context') {
       const rawMsgs = this.blocks.readRaw(blockId, block.rawRef || undefined);
+      // v0.10.4 复审 W42a（第 12 批，真机审计发现）：块 ids 非空但 raw 0 行 = 原文丢失
+      //（真机实证 root b1：raw 0 字节 + ids=[1 条]）——静默返回空数组会让「数据已丢」
+      // 伪装成「无原文可调」，loud 指引 reconcile 才符合「交付内容必须完整」裁决
+      if (rawMsgs.length === 0 && (Array.isArray(block.ids) ? block.ids.length > 0 : true)) {
+        throw new BlockError('RAW_MISSING', `块 ${blockId} 的 raw 归档为空但账本记录 ${Array.isArray(block.ids) ? block.ids.length : '?'} 条折叠消息——原文已丢失（历史版本写入缺陷或外部清空），请检查 ${block.rawRef || `block.${blockId}.raw.jsonl`}`);
+      }
       // v0.10.1（第 15 轮设计裁决，用户决策「改为不消费」）：档案调阅是只读操作——
       // 不再 recordUnfold。旧语义下调阅一次即消费掉整个块：unfold 删块记录 → 指纹探针
       // 10 分钟内把「不在表面」的消息全部驱逐 → raw 沦为孤儿被 reconcile 归档——此后

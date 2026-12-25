@@ -47,11 +47,16 @@ function auditSession(sessDir, label) {
     }
     try {
       const lines = readFileSync(rawPath, 'utf8').split('\n').filter((l) => l.trim());
-      if (Array.isArray(b.ids) && b.ids.length > 0 && lines.length !== b.ids.length) {
-        // v0.10.4 复审 W41（真实数据审计）：区分历史残留——v0.6.34 前 range 字典序解析
-        // 会把区间内非成员消息误物化为 stub（ids>raw），当前代码 ids 精确折叠不再产生；
-        // 多出的 stub 无原文可恢复（content 从未写入 raw），以 raw 行为准
-        problems.push(`块 ${b.id}: raw 行数 ${lines.length} ≠ ids 数 ${b.ids.length}（若账本含 v0.6.34 前 fold 事件，多为字典序误物化的历史残留 stub——原文以 raw 行为准，多出的 id 无 content 可恢复）`);
+      // v0.10.4 复审 W42d（真机审计口径修正）：对账用 folded 实际成员而非裸 ids 数组——
+      // ids 是折叠时刻快照，后续 evict 不改数组（m5.2 合法形态，真机实证 4e5151cc b2/b3
+      // 的幽灵已被驱逐机制自愈，裸数组口径误报）。folded 成员 ≠ raw 行才是真不一致
+      //（v0.6.34 前字典序误物化的历史残留，多出 stub 无 content 可恢复）。
+      const foldedIds = (Array.isArray(b.ids) ? b.ids : []).filter((id) => {
+        const m = wj.ledger.messages.get(id);
+        return m && m.status === 'folded';
+      });
+      if (foldedIds.length > 0 && lines.length !== foldedIds.length) {
+        problems.push(`块 ${b.id}: raw 行数 ${lines.length} ≠ folded 成员 ${foldedIds.length}（v0.6.34 前字典序误物化的历史残留——原文以 raw 行为准，多出 id 无 content 可恢复；可运行 tools/repair-ghost-stubs.mjs <目录> --fix 对齐）`);
       }
     } catch (e) {
       problems.push(`块 ${b.id}: raw 归档不可解析: ${e.message}`);
@@ -130,6 +135,9 @@ for (const { label, f } of reqFiles) {
       try { const r = JSON.parse(x); if (r && r.baseline !== undefined) rs.push(r); } catch {}
     }
     if (rs.length === 0) continue;
+    // v0.10.4 复审 W42c（真机审计）：账本活跃=0 的历史会话（宿主已重置/清空）——
+    // 最后一条遥测是历史时刻快照，误差无当前意义（真机实证 087b9e3e 399.8%），跳过
+    // （判定与账本审计段同源：activeTok/leafTok 可用时为 0 视为历史形态）
     const last = rs[rs.length - 1];
     // 复审 R10（片D ③）+ R10（片D2 ②）：isFinite 硬化——坏字段（字符串/null）记录不再
     // 静默按 0 计账面给假告警，判 '?'（daily-snapshot.mjs:151 同款对齐）

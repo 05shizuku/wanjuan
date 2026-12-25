@@ -602,6 +602,35 @@ this._calibSavedAt = new Map(); // R15-P2-1：calib 节流状态必须挂实例�
     }
     // v0.8.5 P2-5：孤儿档案回收——writeRaw 成功后 recordFold 前崩溃会留下无主 raw/meta
     // （DESIGN §5 承诺 reconcile 回收并计数）。移入 archive/orphan-<ts>/，原文仍可达。
+    // v0.10.4 复审 W42b（第 12 批，真机审计发现）：raw/ids 对账修复——v0.6.34 前 range
+    // 字典序解析会把区间内非成员消息误物化为 folded stub（ids 比 raw 多，真机实证
+    // 4e5151cc b2/b3），full-audit 报「折叠集合与归档不一致」。对账：tolerant 读 raw
+    // （坏行>0 跳过该块防误判），folded 且不在 raw 行的幽灵 stub 写 evict(reconcile)
+    // 对齐为驱逐态（append-only 修正，原文本就不存在）。每轮上限 50 块防大账本长阻塞。
+    try {
+      const wjRec = wj;
+      let audited = 0, aligned = 0;
+      for (const b of wjRec.ledger.listBlocks()) {
+        if (audited >= 50) { out.push(`（对账上限：本轮已核 ${audited} 块，其余下轮继续）`); break; }
+        if (!Array.isArray(b.ids) || b.ids.length === 0) continue;
+        try {
+          const rawMsgs = wjRec.blocks.readRaw(b.id, b.rawRef || undefined, { tolerant: true });
+          if ((wjRec.blocks.lastReadBadLines ?? 0) > 0) continue; // raw 有坏行无法判定幽灵，跳过
+          audited += 1;
+          const rawIds = new Set(rawMsgs.map((m) => m.id));
+          const ghosts = b.ids.filter((id) => {
+            const mm = wjRec.ledger.messages.get(id);
+            return !rawIds.has(id) && mm && mm.status === 'folded' && mm.blockId === b.id;
+          });
+          if (ghosts.length > 0) {
+            wjRec.ledger.recordEvict({ ids: ghosts, why: 'reconcile' });
+            aligned += ghosts.length;
+            out.push(`${b.id}: 对账修复 ${ghosts.length} 条历史误物化 stub（ids=${b.ids.length} raw=${rawMsgs.length}）→ 已对齐为驱逐态`);
+          }
+        } catch { /* raw 读取失败（RAW_MISSING 等）跳过该块对账 */ }
+      }
+      if (aligned > 0) plugin.pushLog('warn', `[reconcile] raw/ids 对账：${aligned} 条历史误物化 stub 已对齐为驱逐态（v0.6.34 前 range 解析时代残留）`);
+    } catch {}
     try {
       const orphans = [];
       for (const f of readdirSync(srec.sid)) {
