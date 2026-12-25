@@ -202,7 +202,10 @@ export class Store {
         this._appendFd = openSync(this._currentSegPath(), 'a');
         this._appendFdSeg = this.segIndex;
       }
-      writeSync(this._appendFd, line, null, 'utf8');
+      // W40 补丁（CI 实证）：windows+node20 的 writeSync(string, null, encoding) 写入位置
+      // 异常（ubuntu 双版/windows22/本地 node26 均绿，仅该组合红）——Buffer 形式无 position
+      // 参数歧义，'a' 模式追加语义在全部 node 版本×平台最成熟
+      writeSync(this._appendFd, Buffer.from(line, 'utf8'));
     } catch (e) {
       // 复审 R11（片A ②）：主写入部分失败（ENOSPC 留半行）后重置尾查标记——
       // 下次 append 重查尾字节补 '\n'，半行不再与新事件拼接（R10 修复残余缝隙）。
