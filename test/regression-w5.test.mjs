@@ -5,11 +5,35 @@
 //   W35：校准落盘失败退避 5 分钟
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Estimator } from '../src/estimate.mjs';
 import { ModelWindows } from '../src/model-windows.mjs';
+import { Store } from '../src/store.mjs';
+import { Ledger } from '../src/ledger.mjs';
+
+test('W40：句柄复用——compact 后 append 落 0000 卷（EPERM/写错卷回归）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wj-w5-fd-'));
+  try {
+    const store = new Store({ dir });
+    const ledger = new Ledger({ store });
+    ledger.recordMsg({ id: 'm1', at: 1, tok: 1, content: 'a' });
+    ledger.compactNow(); // 关句柄 + 写 0000 + 归档
+    ledger.recordMsg({ id: 'm2', at: 2, tok: 1, content: 'b' }); // compact 后 append → 句柄重开
+    ledger.compactNow(); // 二次 compact（W40 前 EPERM：0000 被句柄占用）
+    ledger.recordMsg({ id: 'm3', at: 3, tok: 1, content: 'c' });
+    const events = store.replay().events.filter((e) => e.k === 'msg');
+    assert.deepEqual(events.map((e) => e.id), ['m1', 'm2', 'm3'], '两次 compact 后追加不丢不串卷');
+    // 归档卷未被污染（句柄若写错卷，0000 重建后旧归档里会混入 post-compact 事件）
+    const archive = join(dir, 'archive');
+    const archived = existsSync(archive) ? readdirSync(archive, { recursive: true }).filter((f) => String(f).endsWith('.jsonl')) : [];
+    for (const f of archived) {
+      const txt = readFileSync(join(archive, String(f)), 'utf8');
+      assert.ok(!txt.includes('"id":"m2"') && !txt.includes('"id":"m3"'), `归档卷 ${f} 无 post-compact 污染`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 const warns = (log) => { const a = []; return { a, log: (lv, m) => a.push(`${lv}:${m}`) }; };
 

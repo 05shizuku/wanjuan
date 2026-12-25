@@ -1,5 +1,5 @@
 // src/store.mjs
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, statSync, readdirSync, renameSync, openSync, readSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, writeSync, statSync, readdirSync, renameSync, openSync, readSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 // v0.8.5 P2-13：canonical/hashCanonical 已删（snapshot 死代码的伴生，仅测试用过）
@@ -35,6 +35,8 @@ export class Store {
     this.onWarn = onWarn ?? ((msg) => console.warn(`[wanjuan/store] ${msg}`));
     this.degraded = [];
     this._degradedWarned = false;
+    this._appendFd = null;     // v0.10.4 复审 W40：当前卷追加句柄（按卷缓存，失效三处重开）
+    this._appendFdSeg = -1;    // W40：句柄所属卷序号（rotate/compact 后不匹配即重开）
     // v0.9.0-m5.6（复审 C-P0-1，P0）：只读实例不建目录、不清扫 tmp——审计场景（full-audit）
     // 曾因「构造期自动压缩 + mkdir」重写被审账本；只读语义必须覆盖构造期全部副作用。
     if (!this.readOnly && !existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -50,6 +52,9 @@ export class Store {
 
   _syncSegIndex() {
     this._segSize = undefined; // v0.9.0：卷索引变化（构造/compact/rotate 后）→ 段大小缓存失效
+    // v0.10.4 复审 W40：卷索引变化的唯一句柄失效收口——compact 后旧句柄可能指向被
+    // rename 走的归档卷（写它=写归档卷数据污染），统一关闭待下次 append 重开
+    if (this._appendFd != null) { try { closeSync(this._appendFd); } catch {} this._appendFd = null; this._appendFdSeg = -1; }
     // v0.9.0-m5.6（复审 C-P0-1）：只读实例 + 目录缺失时兜底为空（审计不建目录）
     // v0.10.3 复审 W1：数值排序——段号 ≥10000（5 位）后字典序（'1'<'9'）会把
     // ledger.10000.jsonl 排在 ledger.9999.jsonl 之前，取尾即取错最大段号
@@ -187,13 +192,25 @@ export class Store {
       } catch { this._tailChecked = undefined; }
     }
     try {
-      appendFileSync(this._currentSegPath(), line, 'utf8');
+      // v0.10.4 复审 W40（第 12 批，性能维度）：句柄复用——appendFileSync 每条 open+write+close
+      // 三系统调用占 97% 成本（微基准 216µs vs writeSync 5.4µs，40 倍；10 万写入 18s→~0.5s）。
+      // 句柄按卷缓存（_appendFdSeg 记所属卷），rotate 改 segIndex / _syncSegIndex 关句柄 /
+      // 写失败三处失效重开。durability 语义不变：writeSync 与 appendFileSync 同为无 fsync，
+      // 依赖 OS 刷盘；'a' 模式 OS 级追加，rotate 边界字节一致（微基准 D 演练）。
+      if (this._appendFd == null || this._appendFdSeg !== this.segIndex) {
+        if (this._appendFd != null) { try { closeSync(this._appendFd); } catch {} }
+        this._appendFd = openSync(this._currentSegPath(), 'a');
+        this._appendFdSeg = this.segIndex;
+      }
+      writeSync(this._appendFd, line, null, 'utf8');
     } catch (e) {
       // 复审 R11（片A ②）：主写入部分失败（ENOSPC 留半行）后重置尾查标记——
       // 下次 append 重查尾字节补 '\n'，半行不再与新事件拼接（R10 修复残余缝隙）。
       // 复审 R19（R1 P3）：部分写入已让盘上文件增长 N 字节——statSync 实测回填
       // _segSize（内存计数与盘面一致），不再按陈旧值推迟 roll
+      // W40：写失败后句柄状态未知——关闭待下次 append 重开（statSync 回填保证重开定位准确）
       this._tailChecked = undefined;
+      if (this._appendFd != null) { try { closeSync(this._appendFd); } catch {} this._appendFd = null; this._appendFdSeg = -1; }
       try { this._segSize = statSync(this._currentSegPath()).size; } catch { this._segSize = undefined; }
       throw e;
     }
@@ -319,6 +336,10 @@ export class Store {
   compact(events) {
     // v0.8.0 根锁：只读实例拒绝重写 0000 卷（会与持锁实例的账本分裂）
     if (this.readOnly) throw new Error('wanjuan: 只读实例拒绝对数压缩（根目录锁被其他进程持有）');
+    // v0.10.4 复审 W40：compact 重写 0000 + 归档旧卷——本进程句柄若开着 0000（上个
+    // compact 周期后 append 过）或旧卷，Windows rename 报 EPERM（句柄无 FILE_SHARE_DELETE，
+    // 实证 dsh.test P0-6/stub-unfolded 两钉）。compact 前统一关闭；_syncSegIndex 末尾兜底。
+    if (this._appendFd != null) { try { closeSync(this._appendFd); } catch {} this._appendFd = null; this._appendFdSeg = -1; }
     // 复审 R11（片A P3-3）：compact 与 append 同款消毒兜底——append 正常路径返回宿主
     // 原引用，宿主事后原地突变 content（BigInt/循环引用）会让重序列化抛错
     //（rename 前非破坏、失败可重试；消毒后与盘上历史一致）
