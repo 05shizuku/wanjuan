@@ -48,7 +48,10 @@ function auditSession(sessDir, label) {
     try {
       const lines = readFileSync(rawPath, 'utf8').split('\n').filter((l) => l.trim());
       if (Array.isArray(b.ids) && b.ids.length > 0 && lines.length !== b.ids.length) {
-        problems.push(`块 ${b.id}: raw 行数 ${lines.length} ≠ ids 数 ${b.ids.length}（折叠集合与归档可能不一致）`);
+        // v0.10.4 复审 W41（真实数据审计）：区分历史残留——v0.6.34 前 range 字典序解析
+        // 会把区间内非成员消息误物化为 stub（ids>raw），当前代码 ids 精确折叠不再产生；
+        // 多出的 stub 无原文可恢复（content 从未写入 raw），以 raw 行为准
+        problems.push(`块 ${b.id}: raw 行数 ${lines.length} ≠ ids 数 ${b.ids.length}（若账本含 v0.6.34 前 fold 事件，多为字典序误物化的历史残留 stub——原文以 raw 行为准，多出的 id 无 content 可恢复）`);
       }
     } catch (e) {
       problems.push(`块 ${b.id}: raw 归档不可解析: ${e.message}`);
